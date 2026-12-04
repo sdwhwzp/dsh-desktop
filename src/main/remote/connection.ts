@@ -59,6 +59,7 @@ export class FolderConnection {
     this.socket = socket
     await new Promise<void>((resolve, reject) => {
       let authenticated = false
+      let readyCheck: Promise<void> | undefined
       let fatal = false
       const alive = () => !this.stopped && this.socket === socket && generation === this.generation
       const timeout = setTimeout(() => { reject(new Error('本机目录连接超时，请检查服务器目录端口')); socket.terminate() }, 15_000)
@@ -80,13 +81,14 @@ export class FolderConnection {
             throw new Error('目录授权失效，请移除此接入后重新选择目录')
           }
           if (message.type === 'ready') {
-            if (authenticated || message.workspaceId !== this.grant.id) throw new Error('目录连接身份不匹配')
+            if (readyCheck || message.workspaceId !== this.grant.id) throw new Error('目录连接身份不匹配')
             if (message.token !== undefined) {
               if (typeof message.token !== 'string' || !/^[A-Za-z0-9_-]{32,300}$/.test(message.token)) throw new Error('目录凭据无效')
               this.grant.token = message.token
             }
             if (!this.grant.token) throw new Error('服务器未返回目录凭据')
-            try { await this.authorize() } catch (error) {
+            readyCheck = this.authorize()
+            try { await readyCheck } catch (error) {
               if (!alive()) return
               this.setStatus('账号验证失败，正在重试')
               reject(error)
@@ -101,7 +103,7 @@ export class FolderConnection {
             resolve()
             return
           }
-          if (!authenticated) throw new Error('服务器在授权完成前请求文件')
+          if (!readyCheck) throw new Error('服务器在授权完成前请求文件')
           if (message.type === 'cancel' && typeof message.id === 'string') {
             this.running.get(message.id)?.abort()
             return
@@ -124,6 +126,10 @@ export class FolderConnection {
               throw new Error('此接入仅支持文件、终端与桌面操作')
             }
             const args = record(message.args)
+            if (!authenticated) {
+              await readyCheck
+              if (!authenticated || !alive() || controller.signal.aborted) return
+            }
             await this.authorize()
             if (!alive() || controller.signal.aborted) return
             const value = await this.execute(
@@ -131,7 +137,7 @@ export class FolderConnection {
             )
             if (alive() && !controller.signal.aborted) socket.send(JSON.stringify({ type: 'response', id, ok: true, value }))
           } catch (error) {
-            if (alive()) socket.send(JSON.stringify({ type: 'response', id, ok: false, code: 'LOCAL_ACCESS_FAILED', error: error instanceof Error ? error.message : '文件操作失败' }))
+            if (alive() && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'response', id, ok: false, code: 'LOCAL_ACCESS_FAILED', error: error instanceof Error ? error.message : '文件操作失败' }))
           } finally { this.running.delete(id) }
         })().catch(error => {
           fatal = true
@@ -155,7 +161,7 @@ export class FolderConnection {
   private retry(): void {
     clearTimeout(this.timer)
     this.timer = setTimeout(() => {
-      if (!this.stopped) void this.connect().catch(() => { if (!this.stopped) this.retry() })
+      if (!this.stopped) void this.connect().catch(() => {})
     }, 3_000)
   }
   private setStatus(status: string): void { this.status = status; this.changed() }

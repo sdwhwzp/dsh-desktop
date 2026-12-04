@@ -1,3 +1,5 @@
+import type { UpdateStatus } from './contracts'
+
 /** Public desktop state. Device credentials never cross into a renderer. */
 export interface RemoteAccount { id: number; username: string; role: 'admin' | 'user' }
 export interface RemoteFolder {
@@ -28,4 +30,8 @@ export interface RemoteControllerState {
 }
 export interface RemoteState extends RemoteControllerState {
   network: RemoteNetworkSettings
+  update: RemoteUpdateStatus
 }
+
+/** Update progress shown in the local desktop window. */
+export type RemoteUpdateStatus = UpdateStatus & { installing?: boolean }

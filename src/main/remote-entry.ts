@@ -1,8 +1,11 @@
-import { app, BrowserWindow, WebContentsView, Menu, dialog, ipcMain, session, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, WebContentsView, Menu, dialog, ipcMain, powerMonitor, session, safeStorage, shell, type IpcMainInvokeEvent } from 'electron'
+import electronUpdater from 'electron-updater'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { AUTO_INSTALL_ON_APP_QUIT, supportsAutoUpdates, UPDATE_CHECK_INTERVAL_MS, UPDATE_STARTUP_DELAY_MS } from './update/update-policy'
+import { RemoteUpdates } from './remote/updates'
 import { Gateway, serverOrigin } from './remote/gateway'
 import { FolderStore } from './remote/folder-store'
 import { RemoteController } from './remote/controller'
@@ -20,7 +23,11 @@ let timer: NodeJS.Timeout | undefined
 let removeCookieListener: (() => void) | undefined
 let showingFolders = false
 let stopped = false
-const network = new RemoteNetwork(publish)
+let network = new RemoteNetwork(publish)
+let updates: RemoteUpdates
+let stopUpdateChecks: (() => void) | undefined
+let readyToQuit = false
+let draining: Promise<void> | undefined
 const shellFile = join(__dirname, '../remote/index.html')
 const shellUrl = pathToFileURL(shellFile).href
 const DEFAULT_SERVER = 'https://gr.gr-iot.cn:3081/'
@@ -56,6 +63,7 @@ function snapshot() {
   return {
     ...(controller?.snapshot() ?? { server: '', companion: '', account: null, folders: [], error: null }),
     network: network.settings(),
+    update: updates.snapshot(),
   }
 }
 function publish(): void {
@@ -88,6 +96,7 @@ async function connect(target: string, companion = ''): Promise<void> {
   const browserSession = session.fromPartition(partition)
   await network.prepareSession(browserSession)
   const store = new FolderStore(join(app.getPath('userData'), 'folders.enc'), safeStorage)
+  if (stopped) return
   controller = new RemoteController(new Gateway(origin, browserSession.fetch.bind(browserSession) as typeof fetch, companion), store, executeFile, publish,
     network.agent ? { agent: network.agent } : {})
   const current = controller
@@ -147,7 +156,44 @@ async function bootstrap(): Promise<void> {
   window.webContents.on('will-navigate', event => event.preventDefault())
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.on('resize', layout)
-  window.on('close', () => app.quit())
+  window.on('close', () => { if (!readyToQuit) app.quit() })
+  const installed = supportsAutoUpdates(app.isPackaged, process.platform) && existsSync(join(process.resourcesPath, 'app-update.yml'))
+  const portableWindows = process.platform === 'win32' && !existsSync(join(dirname(process.execPath), 'Uninstall Tizhi AI Desktop.exe'))
+  const engine = installed ? electronUpdater.autoUpdater : undefined
+  if (engine) {
+    engine.autoDownload = false
+    engine.autoInstallOnAppQuit = AUTO_INSTALL_ON_APP_QUIT
+    engine.allowDowngrade = false
+    engine.allowPrerelease = false
+    engine.disableDifferentialDownload = true
+    engine.disableWebInstaller = true
+    if (engine instanceof electronUpdater.NsisUpdater && !portableWindows) engine.installDirectory = dirname(process.execPath)
+  }
+  updates = new RemoteUpdates(app.getVersion(), engine, {
+    prepareNetwork: async () => { if (engine) await network.prepareSession(engine.netSession) },
+    prepareInstall: async () => {
+      await drainClient()
+      if (!stopped) readyToQuit = true
+    },
+    resumeClient: async () => {
+      if (stopped || !readyToQuit) return
+      readyToQuit = false
+      draining = undefined
+      network = new RemoteNetwork(publish)
+      await connectSavedServer()
+    },
+    changed: publish,
+  })
+  if (engine) {
+    const startup = setTimeout(() => { void updates.check(false) }, UPDATE_STARTUP_DELAY_MS)
+    const periodic = setInterval(() => { void updates.check(false) }, UPDATE_CHECK_INTERVAL_MS)
+    powerMonitor.on('resume', updates.checkAfterResume)
+    stopUpdateChecks = () => {
+      clearTimeout(startup)
+      clearInterval(periodic)
+      powerMonitor.off('resume', updates.checkAfterResume)
+    }
+  }
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ label: '梯智 AI', submenu: [{ role: 'about' as const }, { role: 'quit' as const }] }] : []),
     remoteEditMenu(() => showingFolders ? window.webContents : view?.webContents ?? window.webContents, process.platform, app.getLocale()),
@@ -156,9 +202,33 @@ async function bootstrap(): Promise<void> {
   ]))
   ipcMain.handle('remote:state', event => { trusted(event); return snapshot() })
   let busy = false
+  ipcMain.handle('remote:update', async (event, action: unknown) => {
+    trusted(event)
+    if (stopped) return
+    if (action === 'check') await updates.check()
+    else if (action === 'download') await updates.download()
+    else if (action === 'install') {
+      if (busy || updates.installing || updates.snapshot().phase !== 'downloaded') return
+      busy = true
+      try {
+        if (portableWindows) {
+          const chinese = app.getLocale().toLowerCase().startsWith('zh')
+          const choice = await dialog.showMessageBox(window, {
+            type: 'question', message: chinese ? '安装新版并重新打开？' : 'Install the update and reopen the app?',
+            detail: chinese ? '新版将安装到当前用户的应用目录，继续使用已有账号和目录授权。' : 'The new version will be installed for this user and will use your existing account and folders.',
+            buttons: chinese ? ['安装并重启', '稍后'] : ['Install and restart', 'Later'], cancelId: 1, defaultId: 0
+          })
+          if (choice.response !== 0 || stopped) return
+        }
+        await updates.install()
+      } finally {
+        busy = false
+      }
+    } else throw new Error('未知更新操作')
+  })
   ipcMain.handle('remote:action', async (event, action: unknown, value: unknown) => {
     trusted(event)
-    if (stopped) throw new Error('应用正在关闭')
+    if (stopped || updates.installing) throw new Error('应用正在关闭')
     if (busy) throw new Error('请等待当前操作完成')
     busy = true
     try {
@@ -196,12 +266,18 @@ async function bootstrap(): Promise<void> {
     } finally { busy = false }
   })
   await window.loadFile(shellFile)
+  await connectSavedServer()
+}
+
+async function connectSavedServer(): Promise<void> {
   try { await network.start() } catch {
+    if (stopped) return
     showingFolders = true
     publish()
     await network.show(focusNetworkSettings)
     return
   }
+  if (stopped) return
   let target = serverOrigin(DEFAULT_SERVER)
   let companion = DEFAULT_COMPANION
   try {
@@ -214,19 +290,27 @@ async function bootstrap(): Promise<void> {
   else { showingFolders = true; publish() }
 }
 
+function drainClient(): Promise<void> {
+  if (draining) return draining
+  clearInterval(timer)
+  removeCookieListener?.()
+  removeCookieListener = undefined
+  controller?.dispose()
+  draining = Promise.all([waitForLocalOperations(), network.close()]).then(() => undefined)
+  return draining
+}
+
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', () => { window?.show(); window?.focus() })
-  let readyToQuit = false
   app.on('before-quit', event => {
+    if (stopped && !readyToQuit) { event.preventDefault(); return }
+    stopped = true
+    stopUpdateChecks?.()
+    updates?.dispose()
     if (readyToQuit) return
     event.preventDefault()
-    if (stopped) return
-    stopped = true
-    clearInterval(timer)
-    removeCookieListener?.()
-    controller?.dispose()
-    void Promise.allSettled([waitForLocalOperations(), network.close()]).then(() => { readyToQuit = true; app.quit() })
+    void drainClient().catch(error => console.error('关闭桌面连接失败', error)).finally(() => { readyToQuit = true; app.quit() })
   })
   app.whenReady().then(bootstrap).catch(error => {
     dialog.showErrorBox('桌面端启动失败', error instanceof Error ? error.message : '未知错误')

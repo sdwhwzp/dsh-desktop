@@ -1,5 +1,6 @@
 import { ipcRenderer } from 'electron'
 import type { RemoteState } from '../shared/remote'
+import { updateHeadline } from './update-view'
 
 window.addEventListener('DOMContentLoaded', () => {
   const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
@@ -15,6 +16,8 @@ window.addEventListener('DOMContentLoaded', () => {
   const networkRestart = element<HTMLButtonElement>('network-restart')
   const networkLogin = element<HTMLButtonElement>('network-login')
   const networkReveal = element<HTMLButtonElement>('network-key-reveal')
+  const updateButton = element<HTMLButtonElement>('software-update')
+  const chinese = navigator.language.toLowerCase().startsWith('zh')
   let busy = false
   let actionError: string | undefined
   let networkSaved = false
@@ -24,6 +27,23 @@ window.addEventListener('DOMContentLoaded', () => {
     const previous = state
     if (next) state = next
     if (!state) return
+    const update = state.update
+    const headline = updateHeadline(update, chinese ? 'zh' : 'en')
+    const checkLabel = chinese ? '检查更新' : 'Check for updates'
+    const updateLabels = {
+      idle: checkLabel,
+      checking: headline.title,
+      'up-to-date': headline.title,
+      available: chinese ? `下载更新 ${update.availableVersion}` : `Download ${update.availableVersion}`,
+      downloading: chinese ? `下载中 ${Math.round(update.percent ?? 0)}%` : `Downloading ${Math.round(update.percent ?? 0)}%`,
+      downloaded: update.installing ? (chinese ? '正在重启…' : 'Restarting…') : (chinese ? '重启并更新' : 'Restart to update'),
+      error: chinese ? '更新失败，重试' : 'Update failed. Retry',
+      unsupported: chinese ? '此版本需手动更新' : 'Manual updates only',
+    }
+    updateButton.textContent = updateLabels[update.phase]
+    updateButton.title = update.phase === 'error' ? `${headline.description} ${update.message ?? ''}`
+      : `${checkLabel} · v${update.currentVersion}`
+    updateButton.disabled = busy || Boolean(update.installing) || ['checking', 'downloading', 'unsupported'].includes(update.phase)
     if (!previous || previous.server !== state.server) server.value = state.server
     if (!previous || previous.companion !== state.companion) companion.value = state.companion
     element('account').textContent = state.account ? `${state.account.username} · ${state.account.role === 'admin' ? '管理员' : '普通账号'}` : '未登录'
@@ -114,6 +134,13 @@ window.addEventListener('DOMContentLoaded', () => {
   for (const id of ['home', 'folders-page', 'reload', 'add', 'logout']) {
     element(id).addEventListener('click', () => { void act(id === 'folders-page' ? 'folders' : id) })
   }
+  updateButton.addEventListener('click', () => {
+    const phase = state?.update.phase
+    const action = phase === 'available' ? 'download' : phase === 'downloaded' ? 'install' : 'check'
+    void ipcRenderer.invoke('remote:update', action).catch(() => {
+      updateButton.textContent = chinese ? '更新失败，重试' : 'Update failed. Retry'
+    })
+  })
   element('server-form').addEventListener('submit', event => { event.preventDefault(); void act('connect', { server: server.value.trim(), companion: companion.value.trim() }) })
   networkReveal.addEventListener('click', () => {
     const reveal = networkAuthKey.type === 'password'

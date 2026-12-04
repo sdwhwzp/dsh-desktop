@@ -1,4 +1,4 @@
-/** Assemble only the remote client and its WebSocket dependency for distribution. */
+/** Assemble the remote client with its main-process runtime dependencies. */
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createRequire } from 'node:module';
@@ -15,11 +15,12 @@ function copyDependency(name, from, destination) {
   const pkg = JSON.parse(readFileSync(resolve(source, 'package.json'), 'utf8'));
   for (const dependency of Object.keys(pkg.dependencies ?? {})) copyDependency(dependency, source, output);
 }
-for (const name of ['ws', 'https-proxy-agent']) copyDependency(name, root, target);
+const dependencies = Object.fromEntries(['ws', 'https-proxy-agent', 'electron-updater'].map(name => [name, manifest.dependencies[name]]));
+for (const name of Object.keys(dependencies)) copyDependency(name, root, target);
 cpSync(resolve(root, 'LICENSE'), resolve(target, 'LICENSE'));
 writeFileSync(resolve(target, 'package.json'), JSON.stringify({
   name: 'tizhi-ai-desktop', version: manifest.version, private: true, type: 'module',
   description: 'Tizhi AI desktop client for server 30 and account-owned local folders.',
   author: manifest.author, license: 'MIT', main: 'out/main/index.js',
-  dependencies: { ws: manifest.dependencies.ws, 'https-proxy-agent': manifest.dependencies['https-proxy-agent'] }
+  dependencies
 }, null, 2) + '\n');

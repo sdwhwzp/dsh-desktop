@@ -110,6 +110,35 @@ describe('companion connection', () => {
       expect(authorize).toHaveBeenCalledTimes(1)
     } finally { vi.useRealTimers() }
   })
+  it('accepts the first operation after the ready frame while account verification is pending', async () => {
+    const { server, endpoint } = await wsFixture()
+    const row = { ...grant(), endpoint }
+    let finishAuthorization = () => {}
+    const pendingAuthorization = new Promise<void>(resolve => { finishAuthorization = resolve })
+    const authorize = vi.fn(async () => {})
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(pendingAuthorization)
+    const execute = vi.fn(async () => 'done')
+    const client = new FolderConnection(row, authorize, execute, () => {}, () => {})
+    disposers.push(() => client.stop())
+    const response = new Promise<string>(resolve => {
+      server.once('connection', peer => peer.once('message', () => {
+        peer.once('message', raw => resolve(raw.toString()))
+        peer.send(JSON.stringify({ type: 'ready', workspaceId: row.id }))
+        peer.send(JSON.stringify({ type: 'request', id: 'first', operation: 'read', args: { path: 'fixture' } }))
+      }))
+    })
+    await Promise.all([
+      client.connect(),
+      vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(2)).then(() => {
+        expect(execute).not.toHaveBeenCalled()
+        finishAuthorization()
+      }),
+    ])
+    expect(JSON.parse(await response)).toMatchObject({ id: 'first', ok: true, value: 'done' })
+    expect(authorize).toHaveBeenCalledTimes(3)
+    expect(execute).toHaveBeenCalledOnce()
+  })
   it('pairs with shell enabled, authorizes each operation and cancels work on disconnect', async () => {
     const { server, endpoint } = await wsFixture()
     const row = { ...grant(), endpoint, token: '' }

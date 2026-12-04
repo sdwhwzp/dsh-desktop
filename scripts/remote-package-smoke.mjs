@@ -1,6 +1,7 @@
 /** Verify an installed remote client against isolated HTTP/WS fixtures and real file workers. */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,8 +16,10 @@ import { fileURLToPath } from 'node:url';
 const development = process.argv[2] === '--development';
 const executablePath = development ? (await import('electron')).default : resolve(process.argv[2] || '');
 assert.ok(process.argv[2], 'Pass the installed desktop executable path, or --development after build:remote');
+let updatesConfigured = false;
 if (!development) {
   const resources = process.platform === 'darwin' ? resolve(dirname(executablePath), '../Resources') : resolve(dirname(executablePath), 'resources');
+  updatesConfigured = existsSync(join(resources, 'app-update.yml'));
   const helperDirectory = resolve(resources, 'tsnet');
   const helperVersion = JSON.parse(await readFile(resolve(helperDirectory, 'version.json'), 'utf8'));
   const helper = await promisify(execFile)(resolve(helperDirectory, process.platform === 'win32' ? 'dsh-tsnet.exe' : 'dsh-tsnet'), ['--version'], { windowsHide: true, timeout: 10_000 });
@@ -33,12 +36,24 @@ const grants = new Map();
 let activeSocket;
 let client;
 let stateFailure = false;
+let updateDownloads = 0;
 const results = [];
 const account = request => /dsh_gateway_token=(alice|bob)/.exec(request.headers.cookie || '')?.[1];
 const server = createServer((request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1');
   const user = account(request);
-  if (url.pathname === '/gateway/login' && request.method === 'POST') {
+  if (url.pathname === '/fixture/gateway/desktop/updates/latest.yml' || url.pathname === '/fixture/gateway/desktop/updates/latest-mac.yml') {
+    const extension = process.platform === 'win32' ? 'exe' : 'zip';
+    const artifact = `/gateway/desktop/files/smoke-${process.arch}.${extension}`;
+    const sha512 = Buffer.alloc(64).toString('base64');
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({
+      version: '9999.0.0', files: [{ url: artifact, sha512 }], path: artifact, sha512,
+    }));
+  } else if (url.pathname.startsWith('/fixture/gateway/desktop/files/')) {
+    updateDownloads++;
+    response.writeHead(404).end();
+  } else if (url.pathname === '/gateway/login' && request.method === 'POST') {
     const name = url.searchParams.get('user');
     assert.ok(name === 'alice' || name === 'bob');
     response.writeHead(200, { 'Set-Cookie': `dsh_gateway_token=${name}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400` });
@@ -96,9 +111,21 @@ async function remoteEvaluate(expression) {
   }, expression);
 }
 async function launch() {
-  client = await _electron.launch({ executablePath,
-    args: development ? [fileURLToPath(new URL('../out/main/index.js', import.meta.url))] : [],
+  const args = development ? [fileURLToPath(new URL('../out/main/index.js', import.meta.url))] : [];
+  if (process.platform === 'darwin') args.push('--use-mock-keychain');
+  client = await _electron.launch({ executablePath, args,
     cwd: root, env: { ...process.env, DSH_REMOTE_USER_DATA: profile }, timeout: 30_000 });
+  await client.evaluate(({ session }, origin) => {
+    const updateSession = session.fromPartition('electron-updater', { cache: false });
+    updateSession.webRequest.onBeforeRequest((details, callback) => {
+      const url = new URL(details.url);
+      if (url.origin === 'https://gr.gr-iot.cn:3081' && url.pathname.startsWith('/gateway/desktop/')) {
+        callback({ redirectURL: `${origin}/fixture${url.pathname}${url.search}` });
+      } else {
+        callback({ cancel: url.origin !== origin });
+      }
+    });
+  }, `http://127.0.0.1:${server.address().port}`);
   const page = await client.firstWindow();
   await page.locator('#account').waitFor();
   await page.locator('#folders-page').click();
@@ -160,6 +187,16 @@ try {
   await eventually(async () => assert.equal(await remoteEvaluate('location.origin'), origin));
   await eventually(async () => assert.match(await page.locator('#account').textContent(), /未登录/));
   results.push('isolated first launch uses persisted server settings and no production network');
+  const updateButton = page.locator('#software-update');
+  if (updatesConfigured) {
+    await updateButton.click();
+    await eventually(async () => assert.match(await updateButton.textContent(), /9999\.0\.0/));
+    assert.equal(updateDownloads, 0);
+    results.push('in-app check offers the packaged update feed version and waits for download approval');
+  } else {
+    await eventually(async () => assert.match(await updateButton.textContent(), /手动更新|Manual updates/));
+    assert.equal(await updateButton.isEnabled(), false);
+  }
   await login(page, 'alice');
   await page.locator('#folders-page').click();
   assert.equal(await remoteEvaluate('typeof require'), 'undefined');
