@@ -13,6 +13,7 @@ export interface SafeModeManagerOptions {
   dshHome: string
   profile: string
   locale: SafeModeLocale
+  productName?: string
   theme: string
   show: (url: string) => void
   nextAction: () => Promise<{ action: unknown; selection: unknown }>
@@ -43,12 +44,13 @@ export async function runSafeModeManager(options: SafeModeManagerOptions): Promi
   let noticeTone: 'success' | 'error' | undefined
   let seq = 0
   while (!options.isQuitting()) {
-    const plugins = await listInstalledProfilePlugins(options.dshHome, options.profile)
+    const plugins = await listInstalledProfilePlugins(options.dshHome, options.profile, 'switchable')
     const disabled = await listDisabledProfilePlugins(options.dshHome, plugins, options.profile)
     const backups = await options.loadBackups?.().catch(() => []) ?? []
     const healthReports = await options.loadHealthReports?.().catch(() => []) ?? []
     const model = buildSafeModeViewModel({
       locale: options.locale,
+      productName: options.productName,
       plugins,
       disabledPlugins: disabled,
       backups,

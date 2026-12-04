@@ -3,8 +3,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import jsYaml from 'js-yaml'
-import { applyEntryPatches, entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { applyEntryPatches, parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
 import {
   disableMigratedLegacyPreset,
   migrateLegacyAgentPresets
@@ -71,10 +70,10 @@ it('updates a shipped preset row and leaves an invalid legacy preset out of the 
   expect(notes.some((line) => line.includes('broken could not be converted'))).toBe(true)
 
   const shippedText = await readFile(join(import.meta.dirname, '../node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml'), 'utf8')
-  const shipped = jsYaml.load(shippedText, { schema: entryListSchema }) as Array<Record<string, unknown>>
-  const migrated = jsYaml.load(patch, { schema: entryListSchema }) as Array<Record<string, unknown>>
+  const shipped = parseEntryYaml(shippedText) as Array<Record<string, unknown>>
+  const migrated = parseEntryYaml(patch) as Array<Record<string, unknown>>
   const warnings: string[] = []
-  const entries = applyEntryPatches(applyEntryPatches([], shipped, (warning) => warnings.push(warning)), migrated, (warning) => warnings.push(warning))
+  const entries = applyEntryPatches(applyEntryPatches([], shipped, (warning) => warnings.push(warning)).data, migrated, (warning) => warnings.push(warning)).data
   const standard = entries.find((entry) => entry.id === 'preset-standard') as { config?: { id?: string; plugins?: Array<{ id: string }> } } | undefined
   expect(warnings).toEqual([])
   expect(standard?.config?.id).toBe('standard')
@@ -97,7 +96,7 @@ it('appends a legacy preset to a fresh Profile patch with comments and an empty 
   expect(patch).toContain('# Existing Profile comment')
   expect(patch).toContain('id: preset-custom')
   expect(patch).not.toMatch(/^\[\]$/mu)
-  expect(jsYaml.load(patch, { schema: entryListSchema })).toBeInstanceOf(Array)
+  expect(parseEntryYaml(patch)).toBeInstanceOf(Array)
   await migrateLegacyAgentPresets(home, () => {})
   expect(await readFile(patchPath, 'utf8')).toBe(patch)
 })

@@ -1,4 +1,5 @@
 import { desktopLocale } from '../shared/desktop-locale'
+import { preloadProductName } from './product-name'
 import { updateText } from '../shared/desktop-update-messages'
 import { renderUpdateNotes } from './update-notes-view'
 import { popupReleaseNotes } from '../shared/update-release-notes'
@@ -17,7 +18,8 @@ import {
   type UpdateLocale
 } from './update-view'
 import brandMark from '../../build/brand-mark.svg?raw'
-const t = (key: Parameters<typeof updateText>[1], values: Readonly<Record<string, string | number>> = {}) => updateText(locale, key, values)
+import { watchWorkbenchNoticePriority } from './workbench-notice-priority'
+const t = (key: Parameters<typeof updateText>[1], values: Readonly<Record<string, string | number>> = {}) => updateText(locale, key, { app: preloadProductName(process.argv), ...values })
 const ROOT_ID = 'dsh-desktop-update-root'
 let locale: UpdateLocale = 'en'
 let detailOpen = false
@@ -48,6 +50,8 @@ let aboutOpen = false
 let aboutInfo: AboutInfo | null = null
 let receivedStatusEvent = false
 let themeObserver: MutationObserver | undefined
+let workbenchNoticeActive = false
+let stopNoticePriorityWatch: (() => void) | undefined
 
 // The host is attached to documentElement, outside the node that owns Harness
 // tokens. Copy the resolved Desktop theme instead of following the OS scheme.
@@ -130,6 +134,9 @@ function render(): void {
   if (!host || !content || !currentStatus) return
 
   if (
+    // Defer only passive release offers. Manual checks, active downloads and
+    // actionable update errors must remain available while a workbench is broken.
+    (workbenchNoticeActive && !detailOpen && !currentStatus.manual && currentStatus.phase === 'available') ||
     (!shouldShowUpdate(currentStatus, detailOpen) && !(detailOpen && currentStatus.phase === 'error')) ||
     (currentStatus.manual && currentStatus.presentationId !== undefined && currentStatus.presentationId === dismissedPresentationId) ||
     isUpdateDismissed(currentStatus, dismissedVersion, dismissedTransientPhase)
@@ -141,9 +148,13 @@ function render(): void {
   }
 
   host.style.display = 'block'
-  const status = currentStatus
-  const releaseNotes = popupReleaseNotes(status.releaseNotes, locale)
   const centered = detailOpen
+  // The centered check dialog closes on accept before download progress arrives.
+  // Show that gap as a corner download so the release offer does not return.
+  const status = !centered && accepting && currentStatus.phase === 'available'
+    ? { ...currentStatus, phase: 'downloading' as const, percent: 0 }
+    : currentStatus
+  const releaseNotes = popupReleaseNotes(status.releaseNotes, locale)
   host.toggleAttribute('data-dsh-update-corner-visible', !centered)
   host.style.left = centered ? '50%' : 'auto'
   host.style.top = centered ? '50%' : 'auto'
@@ -166,7 +177,7 @@ function render(): void {
   const headline = updateHeadline(status, locale)
   const body = element('div', 'body')
   const title = element('p', 'title')
-  title.textContent = status.phase === 'up-to-date' ? `DSH Desktop v${status.currentVersion}` : headline.title
+  title.textContent = status.phase === 'up-to-date' ? `${preloadProductName(process.argv)} v${status.currentVersion}` : headline.title
   body.appendChild(title)
   row.appendChild(body)
 
@@ -210,6 +221,12 @@ function render(): void {
     accept.disabled = accepting
     accept.addEventListener('click', () => {
       accepting = true
+      if (detailOpen) {
+        detailOpen = false
+        const restore = previousFocus
+        previousFocus = null
+        restore?.focus()
+      }
       render()
       void ipcRenderer.invoke('updates:download').catch((error: unknown) => {
         accepting = false
@@ -358,7 +375,7 @@ function renderAbout(): void {
 
   aboutHost.style.display = 'flex'
   const info = aboutInfo
-  const a = (key: Parameters<typeof updateText>[1]) => updateText(info.locale, key)
+  const a = (key: Parameters<typeof updateText>[1]) => updateText(info.locale, key, { app: preloadProductName(process.argv) })
   const currentVer = info.desktopVersion
 
   let overlay = aboutShadow.querySelector('.about-overlay') as HTMLElement | null
@@ -406,7 +423,7 @@ function renderAbout(): void {
   header.appendChild(switcher)
   card.appendChild(header)
   const title = element('h2', 'about-title')
-  title.textContent = 'DSH Desktop'
+  title.textContent = preloadProductName(process.argv)
   card.appendChild(title)
   const version = element('p', 'about-line')
   version.textContent = `v${info.desktopVersion} (${a('bundled')} Harness ${info.harnessVersion ?? a('unknown')}`
@@ -753,6 +770,7 @@ function stopDesktopThemeWatch(): void {
 
 window.addEventListener('unload', () => {
   stopDesktopThemeWatch()
+  stopNoticePriorityWatch?.()
   window.removeEventListener('pointerdown', onOutsidePointer)
   window.removeEventListener('keydown', onKeydown)
   ipcRenderer.removeListener('updates:status-changed', onUpdateStatus)
@@ -772,4 +790,9 @@ export function mountDesktopUpdateUi(): void {
   mount()
   mountAbout()
   watchDesktopTheme()
+  stopNoticePriorityWatch?.()
+  stopNoticePriorityWatch = watchWorkbenchNoticePriority(document, active => {
+    workbenchNoticeActive = active
+    render()
+  })
 }

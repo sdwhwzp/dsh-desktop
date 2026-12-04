@@ -9,7 +9,7 @@ const changed = (extra = {}) => ok({ changed: true, application: 'restart-requir
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
 const flush = async () => { for (let index = 0; index < 12; index++) await Promise.resolve() }
 
-function setup({ bundles = [], composed = false, language = 'en', desktop = {} } = {}) {
+function setup({ bundles = [], composed = false, language = 'en', desktop = {}, productName } = {}) {
   let inventory = bundles
   let exported
   let dictionaries
@@ -48,14 +48,17 @@ function setup({ bundles = [], composed = false, language = 'en', desktop = {} }
   const sandbox = { document, fetch, setTimeout, dshDesktop: desktop,
     __DSH_BOOT__: { entries: composed ? [{ id: 'dshmarket' }] : [] },
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail } },
-    window: { dispatchEvent: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), __ModuleLoader__: { load({ factory }) { exported = factory(() => React) } } }
+    window: { __DSH_PRODUCT_NAME__: productName, dispatchEvent: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), __ModuleLoader__: { load({ factory }) { exported = factory(() => React) } } }
   }
   vm.runInNewContext(code, sandbox)
   const ctx = {
     remote: { pluginManager: manager, $on: listen(events) }, on: listen(resetEvents),
     effect: effect => { const dispose = effect(); if (typeof dispose === 'function') disposers.push(dispose) },
     locale: { register: (_ns, value) => { dictionaries = value }, bind: () => key => dictionaries[language][key] },
-    slots: { inject: (_name, register) => register(), register: (options, Component) => { slots.set(options.id, { Component, props: options.inject() }) } }
+    slots: { inject: (name, register) => {
+      expect(['plugins.tab', 'settings.section']).toContain(name)
+      register()
+    }, register: (options, Component) => { slots.set(options.id, { options, Component, props: options.inject() }) } }
   }
   exported.apply(ctx)
   const controller = slots.get(composed ? 'desktop-market-management' : 'market').props.controller
@@ -86,6 +89,23 @@ const text = node => typeof node === 'string' ? node : Array.isArray(node) ? nod
 const button = (tree, label) => find(tree, node => node.type === 'button' && text(node) === label)[0]
 
 describe('recommended market ordinary PluginManager client', () => {
+  it.each(['en', 'zh'])('renders the product name while retaining the market identity (%s)', language => {
+    const app = setup({ language, productName: 'Example 桌面' })
+    const page = text(app.mount('market').render())
+    expect(page).toContain('Example 桌面')
+    expect(page).toContain('dsh-market')
+    expect(page).not.toContain('DSH Desktop')
+    app.dispose()
+  })
+
+  it('contributes composed market management to the alpha.3 Plugins tabs', () => {
+    const app = setup({ composed: true })
+    expect(app.slots.has('desktop-host-plugins')).toBe(false)
+    expect(app.slots.get('desktop-market-management').options).toMatchObject({ name: 'plugins.tab', id: 'desktop-market-management' })
+    expect(app.slots.has('market')).toBe(false)
+    app.dispose()
+  })
+
   it('installs through the remote contract with no HTTP calls (including no-Origin calls) or polling', async () => {
     const app = setup()
     await flush()
@@ -288,21 +308,6 @@ describe('recommended market ordinary PluginManager client', () => {
     app.dispose()
   })
 
-  it('keeps the built-in image market conflict guard', async () => {
-    const desktop = {
-      getBuiltInImageGenerationStatus: vi.fn(async () => ({ enabled: false, marketActive: true })),
-      setBuiltInImageGenerationEnabled: vi.fn()
-    }
-    const app = setup({ desktop })
-    const control = app.mount('desktop-host-plugins')
-    control.render(); await flush()
-    const tree = control.render()
-    expect(find(tree, node => node.type === 'input')[0].props.disabled).toBe(true)
-    expect(text(tree)).toContain('Disable the market version')
-    expect(desktop.setBuiltInImageGenerationEnabled).not.toHaveBeenCalled()
-    app.dispose()
-  })
-
   it.each([
     [false, false, 'en'], [false, true, 'zh'], [true, false, 'zh'], [true, true, 'en']
   ])('offers explicit replacement in composed=%s enabled=%s locale=%s without changing selection', async (composed, enabled, language) => {
@@ -358,42 +363,24 @@ describe('recommended market ordinary PluginManager client', () => {
     app.dispose()
   })
 
-  it('does not request a restart when image enablement was applied live', async () => {
-    const desktop = {
-      getBuiltInImageGenerationStatus: vi.fn(async () => ({ enabled: false, marketActive: false })),
-      setBuiltInImageGenerationEnabled: vi.fn(async () => ({ ok: true, restartRequired: false }))
-    }
-    const app = setup({ desktop })
-    const control = app.mount('desktop-host-plugins')
-    control.render(); await flush()
-    const input = find(control.render(), node => node.type === 'input')[0]
-    await input.props.onChange({ preventDefault() {} })
-    expect(button(control.render(), app.dictionaries().en.builtInImageRestart)).toBeUndefined()
-    expect(text(control.render())).toContain(app.dictionaries().en.builtInImageEnabled)
+  it.each([false, true])('omits built-in image controls and bridge calls when composed=%s', async composed => {
+    const desktop = new Proxy({}, { get: () => { throw new Error('The plugin market must not read the removed image bridge') } })
+    const app = setup({ composed, desktop })
+    await flush()
+    expect([...app.slots.keys()]).toEqual([composed ? 'desktop-market-management' : 'market'])
+    const tree = app.mount(composed ? 'desktop-market-management' : 'market').render()
+    expect(find(tree, node => node.props?.['data-testid'] === 'built-in-image-generation-control')).toHaveLength(0)
+    expect(app.getStyle().textContent).not.toContain('dshDesktopBuiltInImage')
     app.dispose()
   })
 
-  it.each(['zh', 'en'])('preserves the recommended entry and built-in image enable/restart behavior in %s', async language => {
-    const desktop = {
-      getBuiltInImageGenerationStatus: vi.fn(async () => ({ enabled: false, marketActive: false })),
-      setBuiltInImageGenerationEnabled: vi.fn(async () => ({ ok: true, restartRequired: true })),
-      restartHarness: vi.fn(async () => ({ ok: true }))
-    }
-    const app = setup({ language, desktop })
+  it.each(['zh', 'en'])('preserves the recommended entry and matching dictionaries in %s', async language => {
+    const app = setup({ language })
     await flush()
-    const copy = app.dictionaries()[language]
-    const page = app.mount('market')
-    expect(text(page.render())).toContain(copy.community)
+    expect(text(app.mount('market').render())).toContain(app.dictionaries()[language].community)
     expect(app.dictionaries().zh).toHaveProperty('enable')
     expect(Object.keys(app.dictionaries().zh).sort()).toEqual(Object.keys(app.dictionaries().en).sort())
-    const control = app.mount('desktop-host-plugins')
-    control.render(); await flush()
-    const input = find(control.render(), node => node.type === 'input')[0]
-    expect(input.props.disabled).toBe(false)
-    await input.props.onChange({ preventDefault() {} })
-    expect(desktop.setBuiltInImageGenerationEnabled).toHaveBeenCalledExactlyOnceWith(true)
-    await button(control.render(), copy.builtInImageRestart).props.onClick()
-    expect(desktop.restartHarness).toHaveBeenCalledTimes(1)
+    expect(Object.keys(app.dictionaries().en).some(key => key.startsWith('builtInImage'))).toBe(false)
     app.dispose()
   })
 })

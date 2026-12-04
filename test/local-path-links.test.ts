@@ -77,13 +77,19 @@ describe('assistant local path links', () => {
     expect(patch).toContain('presented.openFolder')
     expect(patch).toContain('在文件管理器中打开 {name}')
     // Upstream bails out of `forClosing` when the turn produced and presented
-    // nothing; the patch drops that guard so a mention still resolves against
-    // an empty deliverable set.
-    expect(patch).toContain('-\t\t\t\tif (paths === null && presented.length === 0) return void 0;')
-    expect(primitives).toContain('mention.kind === "folder" ? "folder"')
+    // nothing. rc.4 ships that guard minified; the patch deletes it so a
+    // mention still resolves against an empty deliverable set.
+    const droppedGuard = patch
+      .split('\n')
+      .find(line => line.startsWith('-') && line.includes('if(paths===null&&presented.length===0)return void 0'))
+    expect(droppedGuard).toBeDefined()
+    expect(patch.split('\n').some(line =>
+      line.startsWith('+') && line.includes('if(paths===null&&presented.length===0)return void 0')
+    )).toBe(false)
+    expect(primitives).toMatch(/mention\.kind\s*===\s*["`]folder["`]\s*\?\s*["`]folder["`]/)
     expect(primitives).toContain('kind?: "file" | "folder"')
-    expect(chat).toContain('options?.revealInFileManager === true')
-    expect(chat).toContain('openWorkspacePath({ path: hostPathForOpen(cwd, workingPath) })')
+    expect(chat).toContain('options?.revealInFileManager===true')
+    expect(chat).toContain('openWorkspacePath({path:workingPath})')
     expect(chat).toContain('if (!opened.ok) throw opened.error')
     expect(chat).toContain('requestOpenFile(fileOpenError.path, fileOpenError.options)')
     expect(chat).toContain('readonly revealInFileManager?: boolean')
@@ -273,12 +279,14 @@ describe('assistant local path links', () => {
 
   it('parses colon and GitHub line suffixes in Markdown file links and normalizes chat openFile targets', async () => {
     const primitives = await readFile(
-      'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/index.js',
+      'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js',
       'utf8'
     )
     const parseFileLinkFn = extractFunction(primitives, 'parseFileLink')
     expect(parseFileLinkFn).toBeDefined()
-    const parseFileLink = new Function(`${parseFileLinkFn}\nreturn parseFileLink`)() as (
+    const isExplicitFilePathFn = extractFunction(primitives, 'isExplicitFilePath')
+    expect(isExplicitFilePathFn).toBeDefined()
+    const parseFileLink = new Function(`${isExplicitFilePathFn}\n${parseFileLinkFn}\nreturn parseFileLink`)() as (
       value: string
     ) => { path: string; line?: number } | undefined
 

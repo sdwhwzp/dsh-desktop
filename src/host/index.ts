@@ -1,31 +1,62 @@
 import { randomUUID } from 'node:crypto'
+import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication'
+import { withHostProfileUse } from './profile-use'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
 import { localDragResource } from './file-drag'
 import { installOperationDiagnostics } from './operation-diagnostics'
-import { pluginOperationHost } from './upstream-api'
+import { authenticateDesktopHost, enabledPluginIds, pluginOperationHost, quitInspectionHost, runHostProfile } from './upstream-api'
 import { delimiter, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerOfficeEngineResolution } from '../../build/office-engine-resolution.mjs'
-import { inspect } from 'node:util'
-import { StartupError, loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
-import { runProfile } from '@deepseek-ai/dsh/profile-boot'
+import { HIDE_CONSOLE_BOOTSTRAP_ENV } from 'dsh-desktop-market-installer/windows-hide-console'
+import { formatFatalDiagnostic } from './fatal-diagnostic'
+import { installDesktopQuitInspection, type DesktopQuitInspection } from './quit-inspection'
+export { formatFatalDiagnostic } from './fatal-diagnostic'
+import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 
-const MAX_FATAL_DIAGNOSTIC_CHARS = 64 * 1024
-const MAX_ORIGINAL_ERROR_CHARS = 8 * 1024
-const MAX_STARTUP_ENTRY_CHARS = 8 * 1024
 const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/u
+
+export function packageManagerEnvironment(
+  environment: NodeJS.ProcessEnv,
+  executable: string,
+  nodeBin: string
+): Readonly<Record<string, string>> {
+  return {
+    ELECTRON_RUN_AS_NODE: '1',
+    DSH_DESKTOP_NODE_EXECUTABLE: executable,
+    PATH: `${nodeBin}${delimiter}${environment.PATH ?? ''}`,
+    ...(environment[HIDE_CONSOLE_BOOTSTRAP_ENV] === undefined
+      ? {}
+      : { [HIDE_CONSOLE_BOOTSTRAP_ENV]: environment[HIDE_CONSOLE_BOOTSTRAP_ENV] })
+  }
+}
 
 async function main(): Promise<void> {
   // The diagnostic contract brands this startup UUID; randomUUID already returns that shape.
   const runId = randomUUID() as PluginOperationRunId
-  sendIpc({ type: 'starting', runId })
+  const authentication = receiveDesktopSecret(process)
+  sendIpc({ type: 'starting', runId }, error => { if (error !== null) authentication.dispose() })
+  let secret: string
+  try {
+    secret = await authentication.secret
+    authentication.signal.throwIfAborted()
+  } catch (error) {
+    if (!(error instanceof DesktopAuthenticationEnd)) throw error
+    if (error.kind === 'shutdown') sendIpc({ type: 'shutdown-complete' })
+    if (process.connected) process.disconnect()
+    return
+  }
   const runtimeDir = process.argv[2]
   const projectDir = process.argv[3]
   if (runtimeDir === undefined || projectDir === undefined) {
     throw new Error('dsh desktop host: runtime and project directories are required')
   }
+  // argv[4] is the desktop primary runtime. The default composition reads
+  // DSH_PRIMARY_RUNTIME while the profile is evaluated; setting it later leaves
+  // the bundled Python disabled.
+  process.env.DSH_PRIMARY_RUNTIME = process.argv[4] || join(runtimeDir, '..', 'runtime', 'primary-runtime')
   // The packaged engine is spawned by the OS, so it has to resolve under
   // app.asar.unpacked. This path only supplies the archive depth; bin.js is
   // not executed. Outside a package the registration does nothing.
@@ -36,21 +67,17 @@ async function main(): Promise<void> {
   const packageManager = process.argv[5] === undefined ? undefined : {
     command: process.execPath,
     args: ['--expose-internals', process.argv[5]],
-    env: {
-      ELECTRON_RUN_AS_NODE: '1',
-      DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
-      PATH: `${process.argv[6] ?? ''}${delimiter}${process.env.PATH ?? ''}`
-    }
+    env: packageManagerEnvironment(process.env, process.execPath, process.argv[6] ?? '')
   }
-  const application = runProfile({
+  const application = runHostProfile(runtimeDir, {
     environment: loadLayeredEnv('dsh'),
     profile: profileName(),
-    resolvedProfile: { profile, installAnchor },
     patchFiles: productPatchFiles(),
     args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
     ...(packageManager === undefined ? {} : { packageManager })
-  })
+  }, { profile, installAnchor })
   let stopping: Promise<void> | undefined
+  let inspectQuit: (() => Promise<DesktopQuitInspection>) | undefined
   const dragReads = new Map<number, AbortController>()
   const dragTasks = new Set<Promise<void>>()
   const send = (message: object): Promise<void> => new Promise((resolve, reject) => {
@@ -61,7 +88,7 @@ async function main(): Promise<void> {
     await Promise.allSettled(dragTasks)
     const running = await application.catch(() => undefined)
     await running?.shutdown.shutdown(0)
-    await send({ type: 'shutdown-complete' })
+    if (process.connected) await send({ type: 'shutdown-complete' })
     if (process.connected) process.disconnect()
     if (running !== undefined) process.exit()
   })()
@@ -69,6 +96,22 @@ async function main(): Promise<void> {
     if (typeof message !== 'object' || message === null || !('type' in message)) return
     if (message.type === 'shutdown') {
       void stop()
+      return
+    }
+    if (message.type === 'quit-inspection') {
+      if (!('requestId' in message) || typeof message.requestId !== 'number'
+        || !Number.isSafeInteger(message.requestId) || message.requestId <= 0) return
+      const requestId = message.requestId
+      const inspector = inspectQuit
+      if (inspector === undefined || stopping !== undefined) {
+        sendIpc({ type: 'quit-inspection', requestId, activeTasks: false, scheduledTasks: false, error: 'Host task status is unavailable' })
+        return
+      }
+      void inspector().then(result => {
+        sendIpc({ type: 'quit-inspection', requestId, ...result })
+      }, () => {
+        sendIpc({ type: 'quit-inspection', requestId, activeTasks: false, scheduledTasks: false, error: 'Host task inspection failed' })
+      })
       return
     }
     if (message.type === 'file-drag-cancel') {
@@ -98,22 +141,44 @@ async function main(): Promise<void> {
     dragTasks.add(task)
     void task.finally(() => { dragTasks.delete(task) })
   })
+  const onAuthenticationEnd = (): void => {
+    const reason: unknown = authentication.signal.reason
+    if (!(reason instanceof DesktopAuthenticationEnd) && process.connected) {
+      sendIpc({ type: 'fatal', message: reason instanceof Error ? reason.message : 'Desktop authentication ended' })
+    }
+    void stop().catch((error: unknown) => { console.error('Desktop authentication teardown failed', error); process.exitCode = 1 })
+  }
+  authentication.signal.addEventListener('abort', onAuthenticationEnd, { once: true })
+  if (authentication.signal.aborted) onAuthenticationEnd()
   process.once('disconnect', () => { void stop() })
   const { ctx } = await application
+  inspectQuit = installDesktopQuitInspection(quitInspectionHost(ctx))
+  const canPublish = (): boolean => stopping === undefined && process.connected && !authentication.signal.aborted
+  if (!canPublish()) return
+  ctx.effect(() => () => {
+    authentication.signal.removeEventListener('abort', onAuthenticationEnd)
+    authentication.dispose()
+  })
   installOperationDiagnostics(pluginOperationHost(ctx), async record => {
     await send({ type: 'plugin-operation', record })
   }, 32, runId)
-  const url = ctx.connection.authenticatedUrl(`${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}`)
+  const injections = await authenticateDesktopHost(ctx, secret)
+  if (!canPublish()) return
+  const url = `${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}/`
+  const enabledPlugins = await enabledPluginIds(ctx)
+  if (!canPublish()) return
   sendIpc({
     type: 'ready',
     url,
-    injections: ctx.webServer.collectIndexInjections(ctx.connection.browserPeer)
+    injections,
+    // Named Loader ids, with anonymous ids replaced by their module name.
+    enabledPlugins
   })
 }
 
 function sendIpc(message: object, callback?: (error: Error | null) => void): void {
   if (!process.connected || process.send === undefined) {
-    callback?.(null)
+    callback?.(new Error('Desktop parent IPC is disconnected'))
     return
   }
   process.send(message, undefined, undefined, error => {
@@ -135,36 +200,6 @@ function profileName(): string {
   return configured
 }
 
-export function formatFatalDiagnostic(error: unknown): string {
-  const original = inspect(error, { depth: 4, maxArrayLength: 50 })
-  const sections: string[] = []
-  const seen = new Set<Error>()
-  const visit = (value: unknown): void => {
-    if (!(value instanceof Error) || seen.has(value)) return
-    seen.add(value)
-    if (value instanceof StartupError) {
-      if (value.startup !== undefined) sections.push(`Configuration file: ${value.startup.configurationPath}`)
-      const entries = inspect(value.entries, { depth: 6, maxArrayLength: null, maxStringLength: 4096 })
-      sections.push('--- startup entries ---', entries.length <= MAX_STARTUP_ENTRY_CHARS
-        ? entries
-        : `${entries.slice(0, MAX_STARTUP_ENTRY_CHARS)}\n… (startup entries truncated at ${MAX_STARTUP_ENTRY_CHARS} characters)`)
-      sections.push(value.composition === undefined
-        ? 'Startup composition diagnostic unavailable.'
-        : `Omitted plugin rows: ${String(value.composition.omittedPlugins)}; omitted missing-service observations: ${String(value.composition.omittedServices)}.`)
-    }
-    visit(value.cause)
-    if (value instanceof AggregateError) for (const item of value.errors) visit(item)
-  }
-  visit(error)
-  sections.unshift(sections.length === 0 || original.length <= MAX_ORIGINAL_ERROR_CHARS
-    ? original
-    : `${original.slice(0, MAX_ORIGINAL_ERROR_CHARS)}\n… (original error truncated at ${MAX_ORIGINAL_ERROR_CHARS} characters)`)
-  const text = sections.join('\n')
-  if (text.length <= MAX_FATAL_DIAGNOSTIC_CHARS) return text
-  const notice = `\n… (Host diagnostic truncated at ${MAX_FATAL_DIAGNOSTIC_CHARS} characters)`
-  return text.slice(0, MAX_FATAL_DIAGNOSTIC_CHARS - notice.length) + notice
-}
-
 function isDirectRun(): boolean {
   const entry = process.argv[1]
   if (entry === undefined) return false
@@ -172,7 +207,11 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  main().catch((error: unknown) => {
+  const projectDirectory = process.argv[3]
+  const startup = projectDirectory === undefined
+    ? main()
+    : withHostProfileUse(projectDirectory, main)
+  startup.catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error)
     const diagnostic = formatFatalDiagnostic(error)
     sendIpc({ type: 'fatal', message, diagnostic })

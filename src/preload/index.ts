@@ -9,6 +9,7 @@ import { mountDesktopUpdateUi } from './desktop-update-ui'
 import { isPluginLoadError } from './plugin-error-view'
 import { findBootFailureText } from './boot-failure'
 import { mountBootCover, shouldReleaseBootCover } from './boot-cover'
+import { preloadProductName } from './product-name'
 import { markWindowsTitlebar, mountWindowsTitlebarLayout } from './windows-titlebar'
 import { mountMacosWindowChrome } from './macos-window-chrome'
 import { createHostPathsBridge, HOST_PATHS_BRIDGE } from './host-paths'
@@ -35,7 +36,8 @@ const locale: UpdateLocale = navigator.language.toLowerCase().startsWith('zh') ?
 // Cover the Harness document before its own scripts paint the boot failure screen.
 const bootCover = mountBootCover(location.href, {
   document,
-  locale
+  locale,
+  productName: preloadProductName(process.argv)
 })
 
 const reportHarnessBootFailure = installHarnessBootBridge(() => {
@@ -519,10 +521,6 @@ contextBridge.exposeInMainWorld(
     acknowledgeRepairDraft: (sessionId: string, token: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('repair-agent:draft/ack', sessionId, token),
     openRepairAgent: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('repair-agent:open'),
     restartHarness: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('harness:restart'),
-    getBuiltInImageGenerationStatus: (): Promise<{ enabled: boolean; marketActive: boolean }> =>
-      ipcRenderer.invoke('desktop-host-plugin:status'),
-    setBuiltInImageGenerationEnabled: (enabled: boolean): Promise<{ ok: boolean; enabled?: boolean; restartRequired?: boolean; reason?: string }> =>
-      ipcRenderer.invoke('desktop-host-plugin:set-enabled', enabled),
     openInFinder: (path: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('harness:open-in-finder', path)
   })
 )

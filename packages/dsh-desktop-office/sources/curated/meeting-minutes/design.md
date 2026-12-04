@@ -14,14 +14,14 @@
 
 - A4 纵向，约 2cm 页边距；原件三页，新的页数随实际内容形成。
 - 原生 `Title`、`Heading 1`、`Heading 2`，黑色 23 / 14 / 12pt，正文 11pt、精确 16pt 行距；标题与后文绑定。Title 样式和标题段落均清除默认边框。
-- 保留原件 Arial 与冬青黑体的设计，中文使用真实字体族名 `Hiragino Sans GB W3`，粗体由原生引擎选择 W6。未带字重的别名 `Hiragino Sans GB` 在当前 macOS 原生引擎会错误匹配日文字体 Hiragino Sans，造成简体中文字形缺失，即使字体诊断为空也不能视为完整。修改字体时以当前官方 Kit 的字体诊断和逐页检查确认效果。
+- 保留原件 Arial 与冬青黑体的设计，中文使用真实字体族名 `Hiragino Sans GB W3`，粗体由原生引擎选择 W6。未带字重的别名 `Hiragino Sans GB` 在当前 macOS 原生引擎会错误匹配日文字体 Hiragino Sans，造成简体中文字形缺失，即使字体诊断为空也不能视为完整。该字体未安装时，预览生成优先替换为微软雅黑、苹方或思源黑体，不把拉丁字体排在中文黑体之前。修改字体时以当前官方 Kit 的字体诊断和逐页检查确认效果。
 - 行动表三列：任务与交付要求 / 责任分工 / 期限，宽度 10.2 / 3.1 / 3.7cm。任务单元格分层显示任务、交付与来源，来源小字；责任与期限居中。自动行高、完整表格行、重复表头与浅色交替行。
 - 修改列宽时同步原生 tblGrid 与单元格宽度；表格使用精确 14pt 行距。文档网格关闭，段落保持实际行距。页脚使用可编辑 PAGE / NUMPAGES 字段。
 
 ## 做同款流程
 
-所选案例 ID 为 `meeting-minutes`。先调用 `office_template(template_id="meeting-minutes")` 准备当前修订的原生工作副本；使用 `meeting-recap` 组织用户当前材料，配合官方 `office-docx` 与 `load_workspace_dependencies` 提供的安装级 Python 更新工作副本。保持原生段落、标题、表格与页码。
+所选案例 ID 为 `meeting-minutes`。先调用 `office_template(template_id="meeting-minutes")` 准备当前修订的原生工作副本；使用 `meeting-recap` 组织用户当前材料，加载统一 `office` 技能与 `load_workspace_dependencies` 提供的安装级 Python，用 `office_template_write` 按返回的段落 ID 更新当前内容，保持原生段落、标题、表格与页码；需要额外结构检查时使用 python-docx。
 
-用加载技能返回的检查器资源路径运行结构检查，用当前安装包 Kit 导出 PDF 并逐页检查。渲染路径、Python 与字体结果以当前安装资源为准，交付最终 DOCX。
+用 python-docx 核对段落、表格与页码结构；加载 `office` 后，在下一步使用 `document_convert` 导出 PDF、`document_render` 逐页检查。渲染路径、Python 与字体结果以当前安装资源为准，交付最终 DOCX。
 
 preview-checks.json 用于本案例构建预览的中文字形覆盖校验；用户当前材料与行动内容仍以会议原文为准。构建在发布缓存及每次复用时验证预览，逐页视觉检查继续核对正文、表格与分页。

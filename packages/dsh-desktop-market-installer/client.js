@@ -11,11 +11,13 @@ window.__ModuleLoader__.load({
     const RECOMMENDED_MARKET_VERSION = '^1.66.47'
     const MARKET_REPOSITORY = 'https://github.com/dsh-market/dsh-market'
 
+    const productName = typeof window.__DSH_PRODUCT_NAME__ === 'string' && window.__DSH_PRODUCT_NAME__.trim()
+      ? window.__DSH_PRODUCT_NAME__ : 'DSH Desktop'
     const en = {
       nav: 'Plugin market',
       title: 'Plugin market',
-      intro: 'Install dsh-market to browse, search, install, and manage community plugins inside DSH Desktop.',
-      community: 'dsh-market is maintained by its community; installing and using community plugins requires network access, those plugins are not reviewed by DSH Desktop, and after installation dsh-market will notify you when its own updates are available.',
+      intro: `Install dsh-market to browse, search, install, and manage community plugins inside ${productName}.`,
+      community: `dsh-market is maintained by its community; installing and using community plugins requires network access, those plugins are not reviewed by ${productName}, and after installation dsh-market will notify you when its own updates are available.`,
       version: 'Recommended version',
       install: 'Install plugin market',
       enable: 'Enable plugin market',
@@ -27,7 +29,7 @@ window.__ModuleLoader__.load({
       appliedHint: 'Plugin market is enabled.',
       removedAppliedHint: 'dsh-market has been removed.',
       installing: 'Installing plugin market…',
-      installingHint: 'This can take a few minutes. Keep DSH Desktop open while pnpm downloads and configures the plugin.',
+      installingHint: `This can take a few minutes. Keep ${productName} open while pnpm downloads and configures the plugin.`,
       installed: 'Plugin market installed',
       installedHint: 'Restart Harness once to load the complete market interface.',
       restart: 'Restart Harness',
@@ -40,7 +42,7 @@ window.__ModuleLoader__.load({
       repositoryButton: 'View on GitHub',
       futureUpdates: 'After installation, dsh-market will notify you when its own updates are available.',
       managementTab: 'Plugin market',
-      managementIntro: 'Manage the optional dsh-market integration installed by DSH Desktop.',
+      managementIntro: `Manage the optional dsh-market integration installed by ${productName}.`,
       installedVersion: 'Installed version',
       uninstall: 'Uninstall plugin market',
       uninstalling: 'Uninstalling plugin market…',
@@ -52,14 +54,13 @@ window.__ModuleLoader__.load({
       removed: 'Plugin market uninstalled',
       removedHint: 'dsh-market has been removed. Restart Harness to finish.',
       uninstallFailed: 'Plugin market could not be uninstalled.',
-      builtInImageTitle: 'Built-in image generation', builtInImageEnabled: 'The built-in plugin is on.', builtInImageDisabled: 'The built-in plugin is off. You can use the market version.', builtInImageEnable: 'Enable built-in plugin', builtInImageConflict: 'Disable the market version of image generation before enabling the built-in plugin.', builtInImageFailed: 'Could not read or change the built-in plugin state.', builtInImageRetry: 'Try again', builtInImageRestart: 'Restart Harness to apply', builtInImagePending: 'The built-in plugin will load after Harness restarts.'
     }
 
     const zh = {
       nav: '插件市场',
       title: '插件市场',
-      intro: '安装 dsh-market，在 DSH Desktop 内浏览、搜索、安装并管理社区插件。',
-      community: 'dsh-market 由社区维护，安装和使用社区插件需要联网且不由 DSH Desktop 审核，安装后有新版本时会提示并提供升级。',
+      intro: `安装 dsh-market，在 ${productName} 内浏览、搜索、安装并管理社区插件。`,
+      community: `dsh-market 由社区维护，安装和使用社区插件需要联网且不由 ${productName} 审核，安装后有新版本时会提示并提供升级。`,
       version: '推荐版本',
       install: '安装插件市场',
       enable: '启用插件市场',
@@ -71,7 +72,7 @@ window.__ModuleLoader__.load({
       appliedHint: '插件市场已启用。',
       removedAppliedHint: 'dsh-market 已移除。',
       installing: '正在安装插件市场…',
-      installingHint: '下载和配置可能需要几分钟，请保持 DSH Desktop 处于打开状态。',
+      installingHint: `下载和配置可能需要几分钟，请保持 ${productName} 处于打开状态。`,
       installed: '插件市场已安装',
       installedHint: '重启一次 Harness，即可加载完整的插件市场界面。',
       restart: '重启 Harness',
@@ -84,7 +85,7 @@ window.__ModuleLoader__.load({
       repositoryButton: '在 GitHub 查看',
       futureUpdates: '安装后，dsh-market 会在有新版本时提示并提供升级。',
       managementTab: '插件市场',
-      managementIntro: '管理由 DSH Desktop 安装的可选 dsh-market 集成。',
+      managementIntro: `管理由 ${productName} 安装的可选 dsh-market 集成。`,
       installedVersion: '当前版本',
       uninstall: '卸载插件市场',
       uninstalling: '正在卸载插件市场…',
@@ -96,7 +97,6 @@ window.__ModuleLoader__.load({
       removed: '插件市场已卸载',
       removedHint: 'dsh-market 已移除，请重启 Harness 完成卸载。',
       uninstallFailed: '插件市场卸载失败。',
-      builtInImageTitle: '内置生图工具', builtInImageEnabled: '内置插件已启用。', builtInImageDisabled: '内置插件已关闭，可以使用市场版本。', builtInImageEnable: '启用内置插件', builtInImageConflict: '请先停用市场版本的生图工具，再启用内置插件。', builtInImageFailed: '无法读取或更改内置插件状态。', builtInImageRetry: '重试', builtInImageRestart: '重启 Harness 使更改生效', builtInImagePending: '重启 Harness 后将加载内置插件。'
     }
 
     const css = `
@@ -130,7 +130,6 @@ window.__ModuleLoader__.load({
       .dshDesktopMarketSpinner{box-sizing:border-box;width:16px;height:16px;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-label-primary);border-radius:50%;animation:dshDesktopMarketSpin .75s linear infinite}
       .dshDesktopMarketBusy{display:flex;align-items:center;gap:9px}
       .dshDesktopMarketError{color:var(--dsw-alias-state-error-primary)}
-      .dshDesktopBuiltInImage{list-style:none;border:.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-3);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:10px;color:var(--dsw-alias-label-primary)}.dshDesktopBuiltInImageTitle{font-size:15px;font-weight:600}.dshDesktopBuiltInImageHint{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}.dshDesktopBuiltInImageLabel{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.dshDesktopBuiltInImageLabel input{accent-color:var(--dsw-alias-brand-primary)}
       .dshDesktopMarketModalBackdrop{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.42)}
       .dshDesktopMarketModal{box-sizing:border-box;width:min(440px,100%);padding:24px;border:1px solid var(--dsw-alias-border-l2);border-radius:16px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 18px 48px rgba(0,0,0,.18);display:flex;flex-direction:column;gap:12px}
       .dshDesktopMarketModalTitle{margin:0;font-size:18px;font-weight:600;line-height:26px}
@@ -165,53 +164,6 @@ window.__ModuleLoader__.load({
     function marketAlreadyComposed() {
       const entries = globalThis.__DSH_BOOT__?.entries
       return Array.isArray(entries) && entries.some((entry) => entry?.id === 'dshmarket')
-    }
-
-    function BuiltInImageControl({ t }) {
-      const [state, setState] = React.useState(null)
-      const [busy, setBusy] = React.useState(false)
-      const [restart, setRestart] = React.useState(false)
-      const [error, setError] = React.useState('')
-      const [retry, setRetry] = React.useState(0)
-      React.useEffect(() => {
-        const desktop = globalThis.dshDesktop
-        if (!desktop?.getBuiltInImageGenerationStatus) { setError('builtInImageFailed'); return }
-        let active = true
-        void desktop.getBuiltInImageGenerationStatus().then(result => {
-          if (active) { setState(result); setError('') }
-        }, () => { if (active) setError('builtInImageFailed') })
-        return () => { active = false }
-      }, [retry])
-      if (!state && !error) return null
-      const enable = async event => {
-        event.preventDefault()
-        setBusy(true); setError('')
-        try {
-          const result = await globalThis.dshDesktop.setBuiltInImageGenerationEnabled(true)
-          if (!result.ok) { setError(result.reason === 'market-active' ? 'builtInImageConflict' : 'builtInImageFailed'); return }
-          setState(previous => ({ ...previous, enabled: true }))
-          setRestart(result.restartRequired === true)
-          if (result.restartRequired === true) window.dispatchEvent(new CustomEvent('dsh-desktop-restart-required', { detail: { source: 'image', restartRequired: true } }))
-        } catch { setError('builtInImageFailed') }
-        finally { setBusy(false) }
-      }
-      const restartHarness = async () => {
-        setBusy(true); setError('')
-        try {
-          const result = await globalThis.dshDesktop.restartHarness()
-          if (!result.ok) setError('builtInImageFailed')
-        } catch { setError('builtInImageFailed') }
-        finally { setBusy(false) }
-      }
-      return React.createElement('section', { className: 'dshDesktopBuiltInImage', 'data-testid': 'built-in-image-generation-control' },
-        React.createElement('span', { className: 'dshDesktopBuiltInImageTitle' }, t('builtInImageTitle')),
-        state && React.createElement('p', { className: 'dshDesktopBuiltInImageHint' }, t(restart ? 'builtInImagePending' : state.enabled ? 'builtInImageEnabled' : 'builtInImageDisabled')),
-        state?.marketActive && !restart && !state.enabled && React.createElement('p', { className: 'dshDesktopBuiltInImageHint' }, t('builtInImageConflict')),
-        state && !state.enabled && React.createElement('label', { className: 'dshDesktopBuiltInImageLabel' },
-          React.createElement('input', { type: 'checkbox', role: 'switch', checked: restart, disabled: busy || restart || state.marketActive, onChange: enable }), t('builtInImageEnable')),
-        error && React.createElement('p', { className: 'dshDesktopMarketError', role: 'alert' }, t(error)),
-        !state && error && React.createElement('button', { className: 'dshDesktopMarketButton dshDesktopMarketSecondary', type: 'button', onClick: () => { setError(''); setRetry(value => value + 1) } }, t('builtInImageRetry')),
-        restart && React.createElement('button', { className: 'dshDesktopMarketButton dshDesktopMarketSecondary', type: 'button', disabled: busy, onClick: restartHarness }, t('builtInImageRestart')))
     }
 
     // Keep the ordinary manager's inventory and application outcome separate:
@@ -338,6 +290,7 @@ window.__ModuleLoader__.load({
         'div',
         {
           className: 'dshDesktopMarketModalBackdrop',
+          'data-window-drag-exclude': true,
           role: 'presentation',
           onMouseDown: (event) => {
             if (event.target === event.currentTarget && !busy) onCancel()
@@ -775,19 +728,11 @@ window.__ModuleLoader__.load({
         'dsh-desktop-market-installer: copy dictionaries'
       )
       const t = ctx.locale.bind(NS)
-      ctx.slots.inject('settings.plugins.tab', () =>
-        ctx.slots.register(
-          { name: 'settings.plugins.tab', id: 'desktop-host-plugins', order: 20,
-            label: () => t('builtInImageTitle'), locale: NS,
-            inject: () => ({ t, controller }) },
-          BuiltInImageControl
-        )
-      )
       if (marketAlreadyComposed()) {
-        ctx.slots.inject('settings.plugins.tab', () =>
+        ctx.slots.inject('plugins.tab', () =>
           ctx.slots.register(
             {
-              name: 'settings.plugins.tab',
+              name: 'plugins.tab',
               id: 'desktop-market-management',
               order: 30,
               label: () => t('managementTab'),

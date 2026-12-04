@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path'
-import { resolveEnabledGenerations } from './registry.mjs'
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
+import { registryLayout, resolveEnabledGenerations } from './registry.mjs'
 import { readDisabledPlugins } from '../plugin-state.mjs'
 
 /**
@@ -46,6 +46,43 @@ export const REAL_DIRECTORY_IN_PLACE = 'EDSH_REAL_PLUGIN_DIRECTORY'
 
 /** Versioned marker for the manifest fields owned by this derived projection. */
 const PROJECTION_VERSION = 1
+/** Windows denies rename onto a file another handle still has open. */
+const TRANSIENT_REPLACE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+/**
+ * Backoff before each retry. A scanner or Harness read usually drops the
+ * destination within a second; the last attempt still throws if it does not.
+ */
+const REPLACE_RETRY_DELAYS_MS = [40, 120, 300, 700]
+
+function delay(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
+/**
+ * Replace an existing file without deleting it first.
+ *
+ * POSIX `rename` is atomic. On Windows the same call returns EPERM, EACCES,
+ * or EBUSY while the destination is open, which is what generation removal
+ * hits when it republishes `package.json` under a running host. Retry the
+ * same temporary file. Unlinking the destination before the new bytes land
+ * would drop the previous manifest if the lock never clears.
+ */
+async function replaceExistingFile(temporary, destination) {
+  let lastError
+  for (let attempt = 0; attempt <= REPLACE_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await rename(temporary, destination)
+      return
+    } catch (error) {
+      lastError = error
+      if (!TRANSIENT_REPLACE_CODES.has(error?.code)) throw error
+      const wait = REPLACE_RETRY_DELAYS_MS[attempt]
+      if (wait === undefined) break
+      await delay(wait)
+    }
+  }
+  throw lastError
+}
 
 function profileDir(dshHome, profile = 'web') {
   return join(dshHome, 'profiles', profile)
@@ -307,7 +344,7 @@ export async function projectGenerations(dshHome, profile = 'web') {
     await rm(change.oldLink, { force: true, recursive: change.previousIsDirectory }).catch(() => {})
   }
   // Pruning before commit would lose disabled links if manifest publication fails.
-  const unlinked = await pruneStaleGenerationLinks(modulesDir, enabled)
+  const unlinked = await pruneStaleGenerationLinks(modulesDir, enabled, dshHome)
   return { linked, unlinked, bundles }
 }
 
@@ -543,28 +580,37 @@ async function prepareGenerationProjection(dshHome, profile) {
  * link is ours if it is a symlink whose target sits under the generations
  * tree; a real directory or a pnpm link elsewhere is never touched.
  */
-async function pruneStaleGenerationLinks(modulesDir, enabled) {
+async function pruneStaleGenerationLinks(modulesDir, enabled, dshHome) {
+  const live = registryLayout(dshHome).generations
+  const roots = [live, registryLayout(await realpath(dshHome)).generations]
+  try { roots.push(await realpath(live)) } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
   const removed = []
 
   const scan = async (base, prefix) => {
     let entries
     try {
       entries = await readdir(base, { withFileTypes: true })
-    } catch {
-      return
+    } catch (error) {
+      if (error?.code === 'ENOENT') return
+      throw error
     }
     for (const entry of entries) {
       const name = prefix ? `${prefix}/${entry.name}` : entry.name
       const full = join(base, entry.name)
       if (entry.name.startsWith('@') && !prefix) {
-        await scan(full, entry.name)
+        if (entry.isDirectory()) await scan(full, entry.name)
         continue
       }
       if (!entry.isSymbolicLink()) continue
-      const target = await readlink(full).catch(() => '')
-      if (!target.includes(GENERATION_LINK_MARKER)) continue
-      if (!enabled.has(name)) {
-        await rm(full, { recursive: true, force: true }).catch(() => undefined)
+      const target = resolve(base, await readlink(full))
+      const owned = roots.some(root => {
+        const [id] = relative(root, target).split(sep)
+        return id && id !== '..' && !isAbsolute(id) && relative(join(root, id, 'node_modules', name), target) === ''
+      })
+      if (owned && !enabled.has(name)) {
+        await unlink(full)
         removed.push(name)
       }
     }
@@ -710,8 +756,12 @@ async function syncProfileManifest(
   // `.install-complete` fingerprint for no reason.
   if (current !== body) {
     const temporary = `${manifestPath}.${process.pid}.${Date.now()}.tmp`
-    await writeFile(temporary, body, 'utf8')
-    await rename(temporary, manifestPath)
+    try {
+      await writeFile(temporary, body, 'utf8')
+      await replaceExistingFile(temporary, manifestPath)
+    } finally {
+      await rm(temporary, { force: true }).catch(() => undefined)
+    }
   }
 
   return bundles

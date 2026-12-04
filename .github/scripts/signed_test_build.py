@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -15,6 +16,20 @@ from urllib.parse import quote
 from feishu_release_notes import send_feishu_notification
 from test_change_summary import summarize_changes, UNAVAILABLE as SUMMARY_FALLBACK
 
+def artifact_prefix(value: str) -> str:
+    if (not isinstance(value, str) or len(value) > 64
+            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value)
+            or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", value)):
+        raise ValueError("Invalid portable release artifact prefix")
+    return value
+
+
+def product_name(value: str) -> str:
+    if not isinstance(value, str) or value.strip() != value or not re.fullmatch(r"[^\W_][\w .-]{0,79}", value):
+        raise ValueError("Invalid release product name")
+    return value
+
+
 INSTALLERS = {
     "macos": [
         ("macOS Apple Silicon", "dsh-desktop-mac-arm64.dmg"),
@@ -24,13 +39,35 @@ INSTALLERS = {
 }
 
 
-def installer_paths(directory: Path, target: str) -> list[tuple[str, Path]]:
+def installer_paths(directory: Path, target: str, prefix: str = "dsh-desktop") -> list[tuple[str, Path]]:
+    prefix = artifact_prefix(prefix)
     platforms = ["macos", "windows"] if target == "all" else [target]
-    installers = [(label, directory / name) for platform in platforms for label, name in INSTALLERS[platform]]
+    installers = [(label, directory / (prefix + name[len("dsh-desktop"):])) for platform in platforms for label, name in INSTALLERS[platform]]
     for _, file in installers:
         if not file.is_file() or file.stat().st_size == 0:
             raise ValueError(f"Missing or empty signed installer: {file.name}")
     return installers
+
+
+def runtime_paths(directory: Path, target: str, version: str, prefix: str = "dsh-desktop") -> list[tuple[str, Path]]:
+    prefix = artifact_prefix(prefix)
+    targets = [("macOS Apple Silicon", "mac-arm64", "darwin", "arm64"),
+               ("macOS Intel", "mac-x64", "darwin", "x64")] if target in ("all", "macos") else []
+    if target in ("all", "windows"):
+        targets.append(("Windows x64", "windows-x64", "win32", "x64"))
+    sidecars = []
+    for label, suffix, platform, arch in targets:
+        file = directory / f"{prefix}-{suffix}.runtime.json"
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"Missing or empty signed runtime sidecar: {file.name}")
+        manifest = json.loads(file.read_text(encoding="utf-8"))
+        if (not isinstance(manifest, dict) or manifest.get("schemaVersion") != 1
+                or manifest.get("release") != version or manifest.get("stage") != "signed"
+                or manifest.get("platform") != platform or manifest.get("arch") != arch
+                or not isinstance(manifest.get("files"), list) or not isinstance(manifest.get("packages"), list)):
+            raise ValueError(f"Runtime sidecar does not describe selected signed release: {file.name}")
+        sidecars.append((f"{label} 运行时清单", file))
+    return sidecars
 
 
 def test_prefix(version: str, run_id: str) -> str:
@@ -134,7 +171,8 @@ TEST_SUGGESTIONS = """\
 """
 
 
-def build_notification(version: str, installers: list[tuple[str, Path]], repo_id: str, prefix: str, run_url: str, changes: str = "") -> str:
+def build_notification(version: str, installers: list[tuple[str, Path]], repo_id: str, prefix: str, run_url: str, changes: str = "", product: str = "DSH Desktop") -> str:
+    product = product_name(product)
     links = "\n".join(f"- [{label}]({download_url(repo_id, prefix, file.name)})" for label, file in installers)
     if len(changes) > 9000:
         changes = changes[:8500].rsplit("\n", 1)[0] + "\n\n变更较多，已截断展示。"
@@ -142,7 +180,7 @@ def build_notification(version: str, installers: list[tuple[str, Path]], repo_id
     if changes:
         details += f"\n\n[完整提测说明]({download_url(repo_id, prefix, 'test-changes.md')})"
     return (
-        f"**DSH Desktop {version} 测试打包完成**\n\n"
+        f"**{product} {version} 测试打包完成**\n\n"
         f"**下载地址**\n{links}"
         + details
         + f"\n\n{TEST_SUGGESTIONS}"
@@ -156,6 +194,8 @@ def main() -> None:
     parser.add_argument("--target", choices=["all", "macos", "windows"], required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--artifact-prefix", type=artifact_prefix, default="dsh-desktop")
+    parser.add_argument("--product-name", type=product_name, default="DSH Desktop")
     args = parser.parse_args()
     prefix = test_prefix(args.version, args.run_id)
     repo_id = os.environ["MODELSCOPE_REPO_ID"]
@@ -163,16 +203,17 @@ def main() -> None:
     webhook = os.environ["FEISHU_RELEASE_WEBHOOK"]
     if not token or not webhook:
         raise ValueError("ModelScope token and Feishu webhook are required for signed test builds")
-    installers = installer_paths(args.directory, args.target)
+    installers = installer_paths(args.directory, args.target, args.artifact_prefix)
+    sidecars = runtime_paths(args.directory, args.target, args.version, args.artifact_prefix)
     repository_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
     changes = build_test_changes(repository_url)
     changes_file = args.directory / "test-changes.md"
-    changes_file.write_text(f"# DSH Desktop {args.version} 提测说明\n\n{changes}\n", encoding="utf-8")
+    changes_file.write_text(f"# {args.product_name} {args.version} 提测说明\n\n{changes}\n", encoding="utf-8")
     # Import the SDK only for uploads; the notification and selection logic is independently testable.
     from modelscope.hub.api import HubApi
 
     api = HubApi()
-    for _, file in [*installers, ("提测说明", changes_file)]:
+    for _, file in [*installers, *sidecars, ("提测说明", changes_file)]:
         url = download_url(repo_id, prefix, file.name)
         api.upload_file(
             repo_id=repo_id,
@@ -182,9 +223,9 @@ def main() -> None:
             token=token,
         )
         verify_download(url, file.stat().st_size)
-        print(f"Verified signed test installer: {file.name}")
+        print(f"Verified signed test asset: {file.name}")
     run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{args.run_id}"
-    notes = build_notification(args.version, installers, repo_id, prefix, run_url, summarize_test_changes(changes))
+    notes = build_notification(args.version, [*installers, *sidecars], repo_id, prefix, run_url, summarize_test_changes(changes), args.product_name)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as stream:

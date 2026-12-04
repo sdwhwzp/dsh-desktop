@@ -15,6 +15,10 @@ const Modal = ({ open, onClose, title, closeLabel, description, children, footer
 import { JSDOM } from 'jsdom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { parseInstallSpec, PluginManager } from '@deepseek-ai/dsh-plugin-manager'
+import { Context } from '@deepseek-ai/cordis'
+import * as zod from 'zod'
+import * as gateway from '../node_modules/@deepseek-ai/dsh-api-gateway/lib/types/client/index.js'
+import * as registry from '../node_modules/@deepseek-ai/dsh-typert-registry/lib/types/client/index.js'
 
 const source = await readFile(new URL('../packages/dsh-desktop-workbenches/client.js', import.meta.url), 'utf8')
 let root, dom
@@ -27,7 +31,7 @@ afterEach(async () => {
   globalThis.document = previous.document
   globalThis.IS_REACT_ACT_ENVIRONMENT = previous.act
 })
-async function mount(language = 'zh') {
+async function mount(language = 'zh', realPublish = false) {
   dom = new JSDOM('<body><div id="root"></div></body>')
   globalThis.window = dom.window
   globalThis.document = dom.window.document
@@ -61,8 +65,18 @@ async function mount(language = 'zh') {
     localInstall: { phase: 'idle', file: null, requestId: null, pendingBuilds: [], error: '' },
     load: vi.fn(async () => {}), refreshNative: vi.fn(async () => {}), setMarketOpen: vi.fn(),
     leave: vi.fn(async () => { service.state.active = null }),
-    publish: () => { snapshot = { localInstall: service.localInstall, ready: true, restartNeeded: service.restartNeeded }; for (const listener of listeners) listener() },
-    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) }, getSnapshot: () => snapshot
+    draftNotes: new Map(), registrationFailures: new Map(), removedWorkbenchIds: new Set(), listeners,
+    marketCatalog: () => [],
+    publish: () => {
+      if (realPublish) {
+        plugin.Workbenches.prototype.publish.call(service)
+        snapshot = service.snapshot
+      } else {
+        snapshot = { localInstall: service.localInstall, ready: true, restartNeeded: service.restartNeeded }
+        for (const listener of listeners) listener()
+      }
+    },
+    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) }, getSnapshot: () => realPublish ? service.snapshot : snapshot
   })
   service.publish()
   const onInstalled = vi.fn()
@@ -73,6 +87,43 @@ async function mount(language = 'zh') {
   const openUpload = async () => { await openMenu(); await act(async () => { button(language === 'zh' ? '上传安装包安装' : 'Install from a package').click(); await new Promise(resolve => setTimeout(resolve, 0)) }) }
   return { ctx, service, manager, onInstalled, pathFor, openMenu, openUpload, text: () => dom.window.document.body.textContent,
     button: text => [...dom.window.document.querySelectorAll('button')].find(button => button.textContent === text) }
+}
+function installedRequestDraftInitialization(source) {
+  const signature = 'requestDraftInitialization(options)'
+  const start = source.indexOf(signature)
+  const open = start < 0 ? -1 : source.indexOf('{', start + signature.length)
+  if (start < 0 || open < 0 || source.slice(start + signature.length, open).trim() !== '') {
+    throw new Error('Check the installed input draft initialization API')
+  }
+  let depth = 0
+  let quote = ''
+  let escaped = false
+  let templateExpr = 0
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index]
+    if (quote === '`') {
+      if (escaped) { escaped = false; continue }
+      if (char === '\\') { escaped = true; continue }
+      if (char === '`' && templateExpr === 0) { quote = ''; continue }
+      if (char === '$' && source[index + 1] === '{') { templateExpr += 1; index += 1; continue }
+      if (char === '{' && templateExpr > 0) { templateExpr += 1; continue }
+      if (char === '}' && templateExpr > 0) { templateExpr -= 1; continue }
+      continue
+    }
+    if (quote) {
+      if (escaped) { escaped = false; continue }
+      if (char === '\\') { escaped = true; continue }
+      if (char === quote) quote = ''
+      continue
+    }
+    if (char === '"' || char === "'" || char === '`') { quote = char; continue }
+    if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) return vm.runInNewContext(`({${source.slice(start, index + 1)}}).requestDraftInitialization`)
+    }
+  }
+  throw new Error('Check the installed input draft initialization API')
 }
 async function selectFile(name = 'shared.tgz') {
   const input = dom.window.document.querySelector('input[type=file]')
@@ -98,7 +149,7 @@ it('opens a conversation with an unsent draft and leaves active workbench mode',
   ui.service.state.active = 'existing-workbench'
   await act(async () => ui.button('Install in a conversation').click())
   expect(ui.service.leave).toHaveBeenCalledOnce()
-  expect(ui.ctx.uiWorkspace.startSession).toHaveBeenCalledWith('workspace-1', expect.objectContaining({ whenDraftExists: 'append', prompt: expect.stringContaining('I want to install a workbench.') }))
+  expect(ui.ctx.uiWorkspace.startSession).toHaveBeenCalledWith('workspace-1', expect.objectContaining({ whenDraftExists: 'replace', prompt: expect.stringContaining('I want to install a workbench.') }))
   const { prompt } = ui.ctx.uiWorkspace.startSession.mock.calls[0][1]
   expect(prompt).toContain('Ask one necessary question at a time and wait for my answer')
   expect(prompt).toContain('try one main operation')
@@ -107,13 +158,38 @@ it('opens a conversation with an unsent draft and leaves active workbench mode',
   expect(ui.ctx.layout.selectPanel.mock.invocationCallOrder[0]).toBeLessThan(ui.ctx.uiWorkspace.startSession.mock.invocationCallOrder[0])
   expect(ui.manager.installBundle).not.toHaveBeenCalled()
 })
+it.each(['zh', 'en'])('replaces an existing input draft without sending or accumulating instructions (%s)', async language => {
+  const ui = await mount(language)
+  const inputSource = await readFile(new URL('../node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/client.js', import.meta.url), 'utf8')
+  // rc.5 publishes this method on one line. Match the signature and braces so the test runs the installed replace behavior.
+  const initializeDraft = installedRequestDraftInitialization(inputSource)
+  const state = { draft: 'Previous workbench instructions and unfinished prompt' }
+  const input = {
+    snapshot: state, attachmentIds: [], draftInitializationBlocked: () => false,
+    setDraft: vi.fn(text => { state.draft = text }),
+    draftEditor: { appendDraft: vi.fn(text => { state.draft += '\n' + text }) },
+    submit: vi.fn()
+  }
+  ui.ctx.uiWorkspace.startSession.mockImplementation((_workspaceId, options) => initializeDraft.call(input, options))
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await ui.openMenu()
+    await act(async () => ui.button(language === 'zh' ? '通过会话安装' : 'Install in a conversation').click())
+    const { prompt } = ui.ctx.uiWorkspace.startSession.mock.calls.at(-1)[1]
+    expect(state.draft).toBe(prompt)
+    expect(state.draft).not.toContain('Previous workbench instructions')
+  }
+  expect(input.setDraft).toHaveBeenCalledTimes(2)
+  expect(input.draftEditor.appendDraft).not.toHaveBeenCalled()
+  expect(input.submit).not.toHaveBeenCalled()
+})
 it('prepares a default workspace so first use also carries the installation draft', async () => {
   const ui = await mount()
   ui.ctx.workspaces.list.getSnapshot = () => ({ items: [] })
   await ui.openMenu()
   await act(async () => ui.button('通过会话安装').click())
   expect(ui.ctx.workspaces.initializeDefault).toHaveBeenCalledOnce()
-  expect(ui.ctx.uiWorkspace.startSession).toHaveBeenCalledWith('default-workspace', expect.objectContaining({ whenDraftExists: 'append', prompt: expect.stringContaining('我想安装一个工作台') }))
+  expect(ui.ctx.uiWorkspace.startSession).toHaveBeenCalledWith('default-workspace', expect.objectContaining({ whenDraftExists: 'replace', prompt: expect.stringContaining('我想安装一个工作台') }))
   const { prompt } = ui.ctx.uiWorkspace.startSession.mock.calls[0][1]
   expect(prompt).toContain('每次只问一个影响下一步的必要问题，并等待我回答')
   expect(prompt).toContain('实际打开界面并试一次主要操作')
@@ -397,6 +473,76 @@ it('requires a separate user action to approve pending installation scripts', as
   expect(ui.manager.installBundle).toHaveBeenCalledOnce()
   await act(async () => ui.button('Allow these installation scripts and retry').click())
   expect(ui.manager.installBundle).toHaveBeenLastCalledWith('/tmp/shared.tgz', expect.objectContaining({ approvedBuilds: ['build-component'] }))
+})
+it.each(['zh', 'en'])('sends only the displayed exact build keys through the browser Remote after a %s approval click', async language => {
+  const ui = await mount(language, true)
+  const ctx = new Context()
+  const calls = []
+  const initial = ['build-component@1.0.0', '@scope/native@file:fixtures/native.tgz']
+  const changed = ['build-component@2.0.0']
+  let contribution
+  const remoteSource = await readFile(new URL('../node_modules/@deepseek-ai/dsh-api-remotes/lib/client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(remoteSource, { window: { __ModuleLoader__: { load({ factory }) {
+    contribution = factory(name => {
+      if (name === 'zod') return zod
+      throw new Error('Unexpected Remote dependency: ' + name)
+    })
+  } } } })
+  ctx.provide('connection', {
+    rpc: { open: vi.fn(), call: vi.fn(async (path, endpoint, payload) => {
+      // The carrier crosses a JSON boundary before the Host sees options.
+      const args = JSON.parse(JSON.stringify(payload)).args
+      calls.push({ path, endpoint, args })
+      const index = calls.length
+      return { ok: true, value: {
+        changed: index === 3, stage: 'install', target: args.spec,
+        application: index === 3 ? 'applied' : 'failed',
+        ...(index === 3 ? { bundle: 'shared-workbench', version: '1.0.0' } : {
+          pendingBuilds: index === 1 ? initial : changed,
+          packageResult: { output: 'ERR_PNPM_IGNORED_BUILDS', code: 1 }
+        })
+      } }
+    }) },
+    start: () => ({ stop() {} }), registerGenerationSource: () => () => {},
+    generation: { getSnapshot: () => undefined }
+  })
+  const registryFiber = await ctx.plugin(registry)
+  const gatewayFiber = await ctx.plugin(gateway)
+  let dispose
+  try {
+    dispose = await contribution.apply(ctx)
+    ui.ctx.remote = ctx.remote
+    const confirm = language === 'zh' ? '确认安装' : 'Confirm installation'
+    const approve = language === 'zh' ? '允许这些安装脚本并重试' : 'Allow these installation scripts and retry'
+    await ui.openUpload()
+    await selectFile()
+    await act(async () => ui.button(confirm).click())
+    expect(calls).toHaveLength(1)
+    expect(calls[0].args.options).not.toHaveProperty('approvedBuilds')
+    for (const key of initial) expect(ui.text()).toContain(key)
+    expect(ui.button(approve).disabled).toBe(false)
+    const firstRequestId = calls[0].args.options.requestId
+    // Publishing another snapshot must preserve the approval callback's exact list.
+    await act(async () => ui.service.publish())
+    await act(async () => ui.button(approve).click())
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual({ path: '/api', endpoint: 'pluginManager/installBundle', args: {
+      spec: '/tmp/shared.tgz', options: { enabled: true, requestId: expect.any(String), approvedBuilds: initial }
+    } })
+    expect(calls[1].args.options.requestId).not.toBe(firstRequestId)
+    expect(ui.service.localInstall.pendingBuilds).toEqual(changed)
+    // A newly pending key requires another explicit button click.
+    expect(ui.service.localInstall.phase).toBe('error')
+    expect(calls).toHaveLength(2)
+    await act(async () => ui.button(approve).click())
+    expect(calls).toHaveLength(3)
+    expect(calls[2].args.options.approvedBuilds).toEqual(changed)
+    expect(ui.service.localInstall.phase).toBe('installed')
+  } finally {
+    await dispose?.()
+    await gatewayFiber.dispose()
+    await registryFiber.dispose()
+  }
 })
 it('waits for the installed list refresh before navigating and keeps restart status', async () => {
   const ui = await mount('en')

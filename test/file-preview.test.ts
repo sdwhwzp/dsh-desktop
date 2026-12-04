@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import vm from 'node:vm'
-import { describe, expect, it, vi } from 'vitest'
+import ts from 'typescript'
+import { describe, expect, it } from 'vitest'
 import { patchPath, projectRoot } from './patch-path'
 
 async function packageClient(name: string, file = 'lib/client.js'): Promise<string> {
@@ -29,12 +29,21 @@ describe('uploaded file preview', () => {
 
   it('opens relative links in the live working directory and keeps attachment-name precedence', async () => {
     const source = await packageClient('dsh-client-ui-chat')
-    const helpersStart = source.indexOf('const FILE_ADDRESS_PREFIX =')
-    const helpersEnd = source.indexOf('\n\t\t//#endregion', helpersStart)
-    const callbackStart = source.indexOf('openFile: async (path, options) => {') + 'openFile: '.length
-    // rc.1 inserts resolveFilePath between openFile and openExternalLink.
-    const callbackEnd = source.lastIndexOf(',', source.indexOf('resolveFilePath:', callbackStart))
-    expect(callbackEnd).toBeGreaterThan(callbackStart)
+    const syntax = ts.createSourceFile('chat-client.js', source, ts.ScriptTarget.Latest, true)
+    const helpers = new Map<string, string>()
+    let openFile: string | undefined
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) && node.name) helpers.set(node.name.text, node.getText(syntax))
+      if (ts.isPropertyAssignment(node) && node.name.getText(syntax) === 'openFile' && ts.isArrowFunction(node.initializer)) openFile = node.initializer.getText(syntax)
+      ts.forEachChild(node, visit)
+    }
+    visit(syntax)
+    expect(openFile).toBeDefined()
+    const helperNames = ['projectedString', 'selectSessionDirectory', 'sessionDirectory', 'encodeSegment', 'encodePath', 'sessionFileAddress', 'isWindowsStylePath', 'isAbsoluteWorkspacePath', 'resolveWorkspacePath', 'fileAddressFor', 'normalizeOpenFileTarget', 'openResolvedHostFile']
+    const helperCode = helperNames.map(name => {
+      expect(helpers.has(name), `Missing published chat helper ${name}`).toBe(true)
+      return helpers.get(name)
+    }).join('\n')
     let workingDirectory = '/workspace/nested'
     let attached = false
     const opened: unknown[] = []
@@ -44,12 +53,12 @@ describe('uploaded file preview', () => {
       readFileHostPath: async () => attached ? { ok: true, value: { path: '/uploads/report.txt' } } : { ok: false }
     }
     const ctx = {
-      sessions: { list: { getSnapshot: () => ({ byId: { session: { cwd: '/workspace' } } }) } },
+      sessions: { binding: () => ({ session }), list: { getSnapshot: () => ({ byId: { session: { cwd: '/workspace' } }, projectionsBySession: {} }) } },
       sidebarRightTabs: { candidates: () => ['preview'] },
       sidebarRight: { openResource: (...args: unknown[]) => opened.push(args) },
       remote: { session: { openWorkspacePath: async (request: unknown) => { revealed.push(request); return { ok: true } } } }
     }
-    const open = new Function('ctx', 'session', 'sessionId', `${source.slice(helpersStart, helpersEnd)}; return (${source.slice(callbackStart, callbackEnd)});`)(ctx, session, 'session') as (path: string, options?: { line?: number; revealInFileManager?: boolean }) => Promise<void>
+    const open = new Function('ctx', 'session', 'sessionId', `const FILE_ADDRESS_PREFIX = 'dsh-resource://file/';\n${helperCode}; return (${openFile});`)(ctx, session, 'session') as (path: string, options?: { line?: number; revealInFileManager?: boolean }) => Promise<void>
     await open('./report.txt', { line: 7 })
     // Preserve the Host path when renderer session.cwd still names the old root.
     expect(opened.pop()).toEqual(['dsh-resource://file/session/session//workspace/nested/report.txt', { params: { line: 7 } }])
@@ -58,6 +67,10 @@ describe('uploaded file preview', () => {
     expect(opened.pop()).toEqual(['dsh-resource://file/session/session//workspace/changed/report.txt'])
     await open('/workspace/nested/report.txt')
     expect(opened.pop()).toEqual(['dsh-resource://file/session/session//workspace/nested/report.txt'])
+    await open('./report.txt#L12')
+    expect(opened.pop()).toEqual(['dsh-resource://file/session/session//workspace/changed/report.txt', { params: { line: 12 } }])
+    await open('./report.txt:13')
+    expect(opened.pop()).toEqual(['dsh-resource://file/session/session//workspace/changed/report.txt', { params: { line: 13 } }])
     attached = true
     await open('report.txt', { line: 7 })
     expect(opened.pop()).toEqual(['dsh-resource://file/session/session//uploads/report.txt'])
@@ -143,9 +156,9 @@ describe('uploaded file preview', () => {
   it('resolves assistant file mentions via unique attachment name before workspace path', async () => {
     const chat = await packageClient('dsh-client-ui-chat')
 
-    expect(chat).toContain('session.readFileHostPath({ name: path })')
-    expect(chat).toContain('openResolvedHostFile(ctx, sessionId, cwd, byName.value.path)')
-    expect(chat).not.toContain('openResolvedHostFile(ctx, sessionId, cwd, byName.value.path, options)')
+    expect(chat).toMatch(/session\.readFileHostPath\(\{\s*name:\s*path\s*\}\)/)
+    expect(chat).toMatch(/openResolvedHostFile\(ctx,\s*sessionId,\s*cwd,\s*byName\.value\.path\)/)
+    expect(chat).not.toMatch(/openResolvedHostFile\(ctx,\s*sessionId,\s*cwd,\s*byName\.value\.path,\s*options\)/)
     expect(chat).toContain('hostPathForOpen(cwd, path)')
     expect(chat).not.toContain('openFile(attachment.file.name)')
   })
@@ -200,9 +213,9 @@ describe('uploaded file preview', () => {
     expect(sessionPatch).toContain('image preview alias failed')
     expect(sessionPatch).not.toContain('findStagedFilesByName')
     expect(chatPatch).toContain('openUploadedAttachment')
-    expect(chatPatch).toContain('readFileHostPath({ name: path })')
-    expect(chatPatch).toContain('openResolvedHostFile(ctx, sessionId, cwd, byName.value.path)')
-    expect(chatPatch).not.toContain('openResolvedHostFile(ctx, sessionId, cwd, byName.value.path, options)')
+    expect(chatPatch).toMatch(/readFileHostPath\(\{\s*name:\s*path\s*\}\)/)
+    expect(chatPatch).toMatch(/openResolvedHostFile\(ctx,\s*sessionId,\s*cwd,\s*byName\.value\.path\)/)
+    expect(chatPatch).not.toMatch(/openResolvedHostFile\(ctx,\s*sessionId,\s*cwd,\s*byName\.value\.path,\s*options\)/)
     expect(chatPatch).toContain('openResolvedHostFile')
     expect(chatPatch).toContain('openWorkspacePath')
     expect(conversationPatch).toContain('openUploadedAttachment')
@@ -214,57 +227,20 @@ describe('uploaded file preview', () => {
     expect(deliverablesPatch).toContain('@[^\\\\/@\\s]+\\/[^\\\\/@\\s]+(?:@[^\\\\/\\s]+)?')
   })
 
-  it('offers a local-open action when sidebar preview cannot render the file', async () => {
+  it('uses the upstream open-in-app contribution for unpreviewable files', async () => {
     const preview = await packageClient('dsh-client-ui-sidebar-documentpreview')
+    const openInApp = await packageClient('dsh-client-ui-open-in-app')
     const desktop = await readFile(
       path.join(projectRoot, 'packages', 'dsh-desktop-client-ui', 'client.js'),
       'utf8'
     )
 
-    expect(preview).toContain('renderSlot("sidebar.right.tab.document.unpreviewable", fileOwner)')
-    expect(desktop).toContain("ctx.slots.inject('sidebar.right.tab.document.unpreviewable'")
-    expect(desktop).toContain("'data-textpreview-open-local': true")
-    type Element = { props: Record<string, unknown>; children: Element[] }
-    let plugin: { apply(ctx: unknown): void } | undefined
-    let localOpen: { inject(): { openWorkspacePath(request: unknown): Promise<unknown> }; component(props: unknown): Element } | undefined
-    const openWorkspacePath = vi.fn(async (_request: unknown) => ({ ok: true }))
-    vm.runInNewContext(desktop, {
-      document: { documentElement: { dataset: { platform: 'darwin' } } },
-      window: { clearTimeout() {}, setTimeout: () => 0, __ModuleLoader__: { load({ factory }: { factory(require: (name: string) => unknown): typeof plugin }) {
-        plugin = factory(name => name === 'react' ? {
-          createElement: (_type: unknown, props: unknown, ...children: unknown[]) => ({ props, children }),
-          useState: (initial: unknown) => [initial, () => {}],
-          useRef: (current: unknown) => ({ current }), useEffect() {}
-        } : {})
-      } } }
-    })
-    if (!plugin) throw new Error('Desktop client factory was not loaded')
-    plugin.apply({
-      effect() {}, locale: { bind: () => (key: string) => key }, remote: { session: { openWorkspacePath } },
-      slots: {
-        inject(name: string, callback: () => unknown) { if (name === 'sidebar.right.tab.document.unpreviewable') callback() },
-        register(config: { inject: NonNullable<typeof localOpen>['inject'] }, component: NonNullable<typeof localOpen>['component']) {
-          localOpen = { inject: config.inject, component }
-        }
-      }
-    })
-    if (!localOpen) throw new Error('Local-open slot was not registered')
-    const injected = localOpen.inject()
-    const file = localOpen.component({ ...injected, absolutePath: '/workspace/report.docx', t: (key: string) => key })
-    const fileButton = file.children[0]
-    expect(fileButton?.props['data-textpreview-open-local']).toBe(true)
-    ;(fileButton?.props.onClick as () => void)()
-    await Promise.resolve()
-    expect(openWorkspacePath).toHaveBeenCalledExactlyOnceWith({ path: '/workspace/report.docx' })
-    // Archives use the same callback but reveal the authorized path instead of
-    // starting an extractor that can appear to do nothing in the preview pane.
-    for (const absolutePath of ['/workspace/report.zip', 'C:\\workspace\\REPORT.7Z', '/workspace/report.tar.gz']) {
-      const archive = localOpen.component({ ...injected, absolutePath, t: (key: string) => key })
-      ;(archive.children[0]?.props.onClick as () => void)()
-      await Promise.resolve()
-      expect(openWorkspacePath).toHaveBeenLastCalledWith({ path: absolutePath, action: 'reveal' })
-    }
-    expect(desktop).toContain('Open with local app')
-    expect(desktop).toContain('用本地应用打开')
+    expect(preview).toContain('renderSlot(`sidebar.right.tab.document.unpreviewable`,fileOwner)')
+    expect(openInApp).toContain('sidebar.right.tab.document.unpreviewable')
+    expect(openInApp).toContain('OpenPathEmptyAction')
+    expect(openInApp).toContain('open-in-app.toast')
+    expect(desktop).not.toContain("ctx.slots.inject('sidebar.right.tab.document.unpreviewable'")
+    expect(desktop).not.toContain('desktop-open-local')
+    expect(desktop).not.toContain('OpenUnpreviewableFile')
   })
 })
