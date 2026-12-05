@@ -4,22 +4,24 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron } from 'playwright';
 import { WebSocketServer } from 'ws';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { parse, stringify } from 'yaml';
 
 const development = process.argv[2] === '--development';
 const executablePath = development ? (await import('electron')).default : resolve(process.argv[2] || '');
 assert.ok(process.argv[2], 'Pass the installed desktop executable path, or --development after build:remote');
-let updatesConfigured = false;
+let packagedUpdateConfig;
 if (!development) {
   const resources = process.platform === 'darwin' ? resolve(dirname(executablePath), '../Resources') : resolve(dirname(executablePath), 'resources');
-  updatesConfigured = existsSync(join(resources, 'app-update.yml'));
+  const config = join(resources, 'app-update.yml');
+  if (existsSync(config)) packagedUpdateConfig = config;
   const helperDirectory = resolve(resources, 'tsnet');
   const helperVersion = JSON.parse(await readFile(resolve(helperDirectory, 'version.json'), 'utf8'));
   const helper = await promisify(execFile)(resolve(helperDirectory, process.platform === 'win32' ? 'dsh-tsnet.exe' : 'dsh-tsnet'), ['--version'], { windowsHide: true, timeout: 10_000 });
@@ -30,12 +32,14 @@ const reportPath = process.argv[3] && resolve(process.argv[3]);
 const root = await realpath(await mkdtemp(join(tmpdir(), 'tizhi-package-smoke-')));
 const profile = join(root, 'profile');
 const folder = join(root, 'selected-folder');
+const fixtureUpdateConfig = packagedUpdateConfig && join(root, 'app-update.yml');
 const code = 'fixture-pair-code-'.repeat(3);
 const token = 'fixture-directory-token-'.repeat(3);
 const grants = new Map();
 let activeSocket;
 let client;
 let stateFailure = false;
+let updateCache;
 let updateDownloads = 0;
 const results = [];
 const account = request => /dsh_gateway_token=(alice|bob)/.exec(request.headers.cookie || '')?.[1];
@@ -52,7 +56,7 @@ const server = createServer((request, response) => {
     }));
   } else if (url.pathname.startsWith('/fixture/gateway/desktop/files/')) {
     updateDownloads++;
-    response.writeHead(404).end();
+    response.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end('fixture with an invalid checksum');
   } else if (url.pathname === '/gateway/login' && request.method === 'POST') {
     const name = url.searchParams.get('user');
     assert.ok(name === 'alice' || name === 'bob');
@@ -112,10 +116,17 @@ async function remoteEvaluate(expression) {
 }
 async function launch() {
   const args = development ? [fileURLToPath(new URL('../out/main/index.js', import.meta.url))] : [];
+  args.push('--no-proxy-server', '--host-resolver-rules=MAP gr.gr-iot.cn ~NOTFOUND');
   if (process.platform === 'darwin') args.push('--use-mock-keychain');
   client = await _electron.launch({ executablePath, args,
     cwd: root, env: { ...process.env, DSH_REMOTE_USER_DATA: profile }, timeout: 30_000 });
-  await client.evaluate(({ session }, origin) => {
+  await client.evaluate(({ app, session }, { origin, updateConfig }) => {
+    if (updateConfig) {
+      const { join } = process.getBuiltinModule('node:path');
+      const { createRequire } = process.getBuiltinModule('node:module');
+      const appRequire = createRequire(join(app.getAppPath(), 'package.json'));
+      appRequire('electron-updater').autoUpdater.updateConfigPath = updateConfig;
+    }
     const updateSession = session.fromPartition('electron-updater', { cache: false });
     updateSession.webRequest.onBeforeRequest((details, callback) => {
       const url = new URL(details.url);
@@ -125,7 +136,7 @@ async function launch() {
         callback({ cancel: url.origin !== origin });
       }
     });
-  }, `http://127.0.0.1:${server.address().port}`);
+  }, { origin: `http://127.0.0.1:${server.address().port}`, updateConfig: fixtureUpdateConfig });
   const page = await client.firstWindow();
   await page.locator('#account').waitFor();
   await page.locator('#folders-page').click();
@@ -174,6 +185,14 @@ async function expectStopped(pid) {
 
 try {
   await mkdir(profile); await mkdir(folder);
+  if (fixtureUpdateConfig) {
+    const cacheRoot = process.platform === 'win32'
+      ? process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+      : join(homedir(), 'Library', 'Caches');
+    updateCache = await mkdtemp(join(cacheRoot, 'tizhi-package-smoke-'));
+    const config = parse(await readFile(packagedUpdateConfig, 'utf8'));
+    await writeFile(fixtureUpdateConfig, stringify({ ...config, updaterCacheDirName: basename(updateCache) }));
+  }
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
   // Keep packaged tests off the production private network while exercising
@@ -188,11 +207,13 @@ try {
   await eventually(async () => assert.match(await page.locator('#account').textContent(), /未登录/));
   results.push('isolated first launch uses persisted server settings and no production network');
   const updateButton = page.locator('#software-update');
-  if (updatesConfigured) {
-    await updateButton.click();
-    await eventually(async () => assert.match(await updateButton.textContent(), /9999\.0\.0/));
-    assert.equal(updateDownloads, 0);
-    results.push('in-app check offers the packaged update feed version and waits for download approval');
+  if (fixtureUpdateConfig) {
+    await eventually(async () => {
+      assert.match(await updateButton.textContent(), /更新失败|Update failed/);
+      assert.match(await updateButton.getAttribute('title'), /sha512 checksum mismatch/i);
+    });
+    assert.equal(updateDownloads, 1);
+    results.push('startup downloads the update without a click and rejects an invalid checksum');
   } else {
     await eventually(async () => assert.match(await updateButton.textContent(), /手动更新|Manual updates/));
     assert.equal(await updateButton.isEnabled(), false);
@@ -277,5 +298,6 @@ try {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    if (updateCache) await rm(updateCache, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 }

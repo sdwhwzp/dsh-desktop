@@ -1,11 +1,15 @@
 import { EventEmitter, once } from 'node:events'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RemoteUpdates } from '../src/main/remote/updates'
+import { UPDATE_CHECK_INTERVAL_MS, UPDATE_STARTUP_DELAY_MS } from '../src/main/update/update-policy'
+
+const updateInfo = { version: '0.1.11', files: [], path: 'installer', sha512: 'fixture', releaseDate: '2026-12-04' }
+const availableUpdate = { isUpdateAvailable: true, updateInfo, versionInfo: updateInfo }
+const firstRetryDelay = 5 * 60 * 1000
 
 function setup() {
-  const updateInfo = { version: '0.1.11', files: [], path: 'installer', sha512: 'fixture', releaseDate: '2026-12-04' }
   const engine = Object.assign(new EventEmitter(), {
-    checkForUpdates: vi.fn(async () => ({ isUpdateAvailable: true, updateInfo, versionInfo: updateInfo })),
+    checkForUpdates: vi.fn(async () => availableUpdate),
     downloadUpdate: vi.fn(async () => ['installer']),
     quitAndInstall: vi.fn(),
   })
@@ -21,23 +25,34 @@ function setup() {
 }
 
 describe('remote desktop updates', () => {
-  it('checks through the private network and waits for approval at both steps', async () => {
-    const { updates, engine, hooks } = setup()
-    await updates.install()
-    await updates.download()
-    await Promise.all([updates.check(false), updates.check()])
-    expect(hooks.prepareNetwork).toHaveBeenCalledBefore(engine.checkForUpdates)
-    expect(engine.checkForUpdates).toHaveBeenCalledTimes(1)
-    expect(updates.snapshot()).toMatchObject({ phase: 'available', availableVersion: '0.1.11', manual: false })
-    expect(engine.downloadUpdate).not.toHaveBeenCalled()
+  afterEach(() => vi.useRealTimers())
 
-    engine.downloadUpdate.mockImplementationOnce(async () => {
-      engine.emit('download-progress', { percent: 42 })
-      expect(updates.snapshot()).toMatchObject({ phase: 'downloading', percent: 42 })
-      return ['installer']
-    })
-    await updates.download()
+  it('checks and downloads in the background and waits for the user to restart', async () => {
+    vi.useFakeTimers()
+    const { updates, engine, hooks } = setup()
+    let finishDownload = (_files: string[]) => {}
+    engine.downloadUpdate.mockImplementationOnce(() => new Promise(resolve => { finishDownload = resolve }))
+
+    updates.start()
+    updates.start()
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS)
+
+    engine.emit('download-progress', { percent: 42 })
+    expect(updates.snapshot()).toMatchObject({ phase: 'downloading', availableVersion: '0.1.11', percent: 42, manual: false })
+    expect(hooks.prepareNetwork).toHaveBeenCalledBefore(engine.checkForUpdates)
+
+    await updates.check()
+    await updates.install()
+    expect(engine.checkForUpdates).toHaveBeenCalledOnce()
+    expect(engine.downloadUpdate).toHaveBeenCalledOnce()
+    expect(engine.quitAndInstall).not.toHaveBeenCalled()
+
+    finishDownload(['installer'])
+    await vi.advanceTimersByTimeAsync(0)
     expect(updates.snapshot()).toMatchObject({ phase: 'downloaded', installing: false })
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
+    updates.checkAfterResume()
+    expect(engine.checkForUpdates).toHaveBeenCalledOnce()
     expect(engine.quitAndInstall).not.toHaveBeenCalled()
 
     await updates.install()
@@ -45,15 +60,71 @@ describe('remote desktop updates', () => {
     expect(engine.quitAndInstall).toHaveBeenCalledExactlyOnceWith(true, true)
   })
 
-  it('allows retry after a download failure and restores the connection after an installer error', async () => {
+  it('retries an offline check and an interrupted download without a click', async () => {
+    vi.useFakeTimers()
+    const { updates, engine } = setup()
+    engine.checkForUpdates.mockRejectedValueOnce(new Error('offline'))
+    engine.downloadUpdate.mockRejectedValueOnce(new Error('download interrupted'))
+
+    updates.start()
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS)
+    expect(updates.snapshot()).toMatchObject({ phase: 'error', message: 'offline' })
+    expect(engine.downloadUpdate).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(firstRetryDelay)
+    expect(updates.snapshot()).toMatchObject({ phase: 'error', message: 'download interrupted' })
+    expect(engine.downloadUpdate).toHaveBeenCalledOnce()
+
+    await vi.advanceTimersByTimeAsync(firstRetryDelay * 2 - 1)
+    expect(engine.downloadUpdate).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(updates.snapshot()).toMatchObject({ phase: 'downloaded', manual: false })
+    expect(engine.downloadUpdate).toHaveBeenCalledTimes(2)
+    expect(engine.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('checks periodically after finding no update and clears the next check when quitting', async () => {
+    vi.useFakeTimers()
+    const { updates, engine } = setup()
+    engine.checkForUpdates.mockResolvedValue({ ...availableUpdate, isUpdateAvailable: false })
+
+    updates.start()
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS)
+    expect(updates.snapshot().phase).toBe('up-to-date')
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
+    expect(engine.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(engine.downloadUpdate).not.toHaveBeenCalled()
+
+    updates.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
+    expect(engine.checkForUpdates).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not start downloading if the check finishes after quit', async () => {
+    vi.useFakeTimers()
+    const { updates, engine } = setup()
+    let finishCheck = (_result: typeof availableUpdate) => {}
+    engine.checkForUpdates.mockImplementationOnce(() => new Promise(resolve => { finishCheck = resolve }))
+
+    updates.start()
+    const check = updates.check()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(engine.checkForUpdates).toHaveBeenCalledOnce()
+    await updates.check()
+    updates.dispose()
+    finishCheck(availableUpdate)
+    await check
+    expect(engine.checkForUpdates).toHaveBeenCalledOnce()
+    expect(engine.downloadUpdate).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('downloads when checking manually and restores the connection after an installer error', async () => {
+    vi.useFakeTimers()
     const { updates, engine, hooks, events } = setup()
     await updates.check()
-    engine.downloadUpdate.mockRejectedValueOnce(new Error('invalid checksum'))
-    await updates.download()
-    expect(updates.snapshot()).toMatchObject({ phase: 'error', message: 'invalid checksum' })
-
-    await updates.check()
-    await updates.download()
+    expect(updates.snapshot()).toMatchObject({ phase: 'downloaded', manual: true })
     await updates.install()
     const recovered = once(events, 'changed')
     engine.emit('error', new Error('installer failed'))
@@ -63,9 +134,9 @@ describe('remote desktop updates', () => {
   })
 
   it('keeps the client open if shutdown preparation fails', async () => {
+    vi.useFakeTimers()
     const { updates, engine, hooks } = setup()
     await updates.check()
-    await updates.download()
     hooks.prepareInstall.mockRejectedValueOnce(new Error('helper still running'))
     await updates.install()
     expect(engine.quitAndInstall).not.toHaveBeenCalled()
@@ -76,7 +147,6 @@ describe('remote desktop updates', () => {
   it('waits for shutdown preparation before accepting an installer error', async () => {
     const { updates, engine, hooks } = setup()
     await updates.check()
-    await updates.download()
     hooks.prepareInstall.mockImplementationOnce(async () => {
       engine.emit('error', new Error('late download notification'))
     })
@@ -91,7 +161,6 @@ describe('remote desktop updates', () => {
     const preparation = new Promise<void>(resolve => { finishPreparation = resolve })
     hooks.prepareInstall.mockReturnValueOnce(preparation)
     await updates.check()
-    await updates.download()
     const install = updates.install()
     updates.dispose()
     finishPreparation()

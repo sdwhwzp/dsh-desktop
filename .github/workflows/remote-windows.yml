@@ -62,7 +62,7 @@ jobs:
         run: npx vitest run test/remote-desktop.test.ts test/remote-permissions.test.ts test/remote-editing.test.ts test/tsnet.test.ts test/remote-network.test.ts test/windows-directory-installer.test.ts
       - run: npx tsc --noEmit -p tsconfig.remote.json
       - name: Verify in-app updates
-        run: npx vitest run test/remote-updates.test.ts
+        run: npx vitest run test/remote-updates.test.ts test/remote-windows-publish-config.test.ts
       - run: go test ./...
         working-directory: tsnet
       - name: Build Windows packages

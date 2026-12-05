@@ -18,7 +18,7 @@ module.exports = {
   win: {
     icon: 'build/icon.ico', requestedExecutionLevel: 'asInvoker',
     target: [{ target: 'nsis', arch: ['x64'] }, { target: 'zip', arch: ['x64'] }],
-    publish: windowsPublisher ? updateFeed : null,
+    publish: updateFeed,
     ...(windowsPublisher && {
       forceCodeSigning: true, verifyUpdateCodeSignature: true, signtoolOptions: { publisherName: windowsPublisher }
     })

@@ -1,7 +1,9 @@
-import type { AppUpdater } from 'electron-updater'
+import type { AppUpdater, UpdateCheckResult } from 'electron-updater'
 import { initialUpdateStatus, reduceUpdateStatus, type UpdateStateEvent } from '../update/update-state'
-import { shouldCheckAfterResume } from '../update/update-policy'
+import { shouldCheckAfterResume, UPDATE_CHECK_INTERVAL_MS, UPDATE_STARTUP_DELAY_MS } from '../update/update-policy'
 import type { RemoteUpdateStatus } from '../../shared/remote'
+
+const INITIAL_RETRY_DELAY_MS = 5 * 60 * 1000
 
 interface Subscribe {
   (event: 'download-progress', listener: (progress: { percent: number }) => void): void
@@ -15,13 +17,16 @@ interface UpdateHooks {
   changed: () => void
 }
 
-/** Owns checks, user-approved downloads and restarts for the remote desktop distribution. */
+/** Downloads remote desktop updates in the background and installs on request. */
 export class RemoteUpdates {
   private status: ReturnType<typeof initialUpdateStatus>
   private disposed = false
   private active = false
   private installation: 'preparing' | 'installing' | 'recovering' | undefined
   private lastCheckedAt = 0
+  private checkTimer: NodeJS.Timeout | undefined
+  private retryDelay = INITIAL_RETRY_DELAY_MS
+  private downloadCancellation: UpdateCheckResult['cancellationToken']
   private readonly progress = ({ percent }: { percent: number }) => {
     if (this.status.phase === 'downloading') this.transition({ type: 'progress', percent })
   }
@@ -42,12 +47,18 @@ export class RemoteUpdates {
     return { ...this.status, installing: this.installing }
   }
 
+  start(): void {
+    if (this.engine && this.status.phase === 'idle' && !this.checkTimer) this.scheduleCheck(UPDATE_STARTUP_DELAY_MS)
+  }
+
   readonly checkAfterResume = (): void => {
     if (shouldCheckAfterResume(this.lastCheckedAt)) void this.check(false)
   }
 
   async check(manual = true): Promise<void> {
     if (!this.engine || this.disposed || this.active || this.installing || !['idle', 'up-to-date', 'error'].includes(this.status.phase)) return
+    clearTimeout(this.checkTimer)
+    this.checkTimer = undefined
     this.lastCheckedAt = Date.now()
     this.active = true
     this.transition({ type: 'check', manual })
@@ -55,28 +66,26 @@ export class RemoteUpdates {
       await this.hooks.prepareNetwork()
       if (this.disposed) return
       const result = await this.engine.checkForUpdates()
+      if (this.disposed) return
       if (!result) throw new Error('Update provider unavailable')
-      this.transition(result.isUpdateAvailable
-        ? { type: 'available', version: result.updateInfo.version }
-        : { type: 'not-available' })
+      if (result.isUpdateAvailable) {
+        const { version } = result.updateInfo
+        this.downloadCancellation = result.cancellationToken
+        this.status = reduceUpdateStatus(this.status, { type: 'available', version })
+        this.transition({ type: 'progress', percent: 0 })
+        await this.engine.downloadUpdate(this.downloadCancellation)
+        this.transition({ type: 'downloaded', version })
+      } else {
+        this.transition({ type: 'not-available' })
+        this.scheduleCheck(UPDATE_CHECK_INTERVAL_MS)
+      }
+      this.retryDelay = INITIAL_RETRY_DELAY_MS
     } catch (error) {
       this.failed(error)
+      this.scheduleCheck(this.retryDelay)
+      this.retryDelay = Math.min(this.retryDelay * 2, UPDATE_CHECK_INTERVAL_MS)
     } finally {
-      this.active = false
-    }
-  }
-
-  async download(): Promise<void> {
-    const version = this.status.availableVersion
-    if (!this.engine || this.disposed || this.active || this.status.phase !== 'available' || !version) return
-    this.active = true
-    this.transition({ type: 'progress', percent: 0 })
-    try {
-      await this.engine.downloadUpdate()
-      this.transition({ type: 'downloaded', version })
-    } catch (error) {
-      this.failed(error)
-    } finally {
+      this.downloadCancellation = undefined
       this.active = false
     }
   }
@@ -96,9 +105,21 @@ export class RemoteUpdates {
   }
 
   dispose(): void {
+    if (this.disposed) return
     this.disposed = true
+    clearTimeout(this.checkTimer)
+    this.checkTimer = undefined
+    this.downloadCancellation?.cancel()
     this.engine?.off('download-progress', this.progress)
     this.engine?.off('error', this.error)
+  }
+
+  private scheduleCheck(delay: number): void {
+    if (this.disposed) return
+    this.checkTimer = setTimeout(() => {
+      this.checkTimer = undefined
+      void this.check(false)
+    }, delay)
   }
 
   private failed(reason: unknown): void {
@@ -115,6 +136,7 @@ export class RemoteUpdates {
     } finally {
       this.installation = undefined
       this.failed(reason)
+      this.scheduleCheck(UPDATE_CHECK_INTERVAL_MS)
     }
   }
 

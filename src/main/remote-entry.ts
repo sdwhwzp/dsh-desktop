@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { AUTO_INSTALL_ON_APP_QUIT, supportsAutoUpdates, UPDATE_CHECK_INTERVAL_MS, UPDATE_STARTUP_DELAY_MS } from './update/update-policy'
+import { AUTO_INSTALL_ON_APP_QUIT, supportsAutoUpdates } from './update/update-policy'
 import { RemoteUpdates } from './remote/updates'
 import { Gateway, serverOrigin } from './remote/gateway'
 import { FolderStore } from './remote/folder-store'
@@ -25,7 +25,6 @@ let showingFolders = false
 let stopped = false
 let network = new RemoteNetwork(publish)
 let updates: RemoteUpdates
-let stopUpdateChecks: (() => void) | undefined
 let readyToQuit = false
 let draining: Promise<void> | undefined
 const shellFile = join(__dirname, '../remote/index.html')
@@ -185,14 +184,8 @@ async function bootstrap(): Promise<void> {
     changed: publish,
   })
   if (engine) {
-    const startup = setTimeout(() => { void updates.check(false) }, UPDATE_STARTUP_DELAY_MS)
-    const periodic = setInterval(() => { void updates.check(false) }, UPDATE_CHECK_INTERVAL_MS)
     powerMonitor.on('resume', updates.checkAfterResume)
-    stopUpdateChecks = () => {
-      clearTimeout(startup)
-      clearInterval(periodic)
-      powerMonitor.off('resume', updates.checkAfterResume)
-    }
+    updates.start()
   }
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(process.platform === 'darwin' ? [{ label: '梯智 AI', submenu: [{ role: 'about' as const }, { role: 'quit' as const }] }] : []),
@@ -206,7 +199,6 @@ async function bootstrap(): Promise<void> {
     trusted(event)
     if (stopped) return
     if (action === 'check') await updates.check()
-    else if (action === 'download') await updates.download()
     else if (action === 'install') {
       if (busy || updates.installing || updates.snapshot().phase !== 'downloaded') return
       busy = true
@@ -306,8 +298,10 @@ else {
   app.on('before-quit', event => {
     if (stopped && !readyToQuit) { event.preventDefault(); return }
     stopped = true
-    stopUpdateChecks?.()
-    updates?.dispose()
+    if (updates) {
+      powerMonitor.off('resume', updates.checkAfterResume)
+      updates.dispose()
+    }
     if (readyToQuit) return
     event.preventDefault()
     void drainClient().catch(error => console.error('关闭桌面连接失败', error)).finally(() => { readyToQuit = true; app.quit() })

@@ -34,7 +34,7 @@ window.addEventListener('DOMContentLoaded', () => {
       idle: checkLabel,
       checking: headline.title,
       'up-to-date': headline.title,
-      available: chinese ? `下载更新 ${update.availableVersion}` : `Download ${update.availableVersion}`,
+      available: headline.title,
       downloading: chinese ? `下载中 ${Math.round(update.percent ?? 0)}%` : `Downloading ${Math.round(update.percent ?? 0)}%`,
       downloaded: update.installing ? (chinese ? '正在重启…' : 'Restarting…') : (chinese ? '重启并更新' : 'Restart to update'),
       error: chinese ? '更新失败，重试' : 'Update failed. Retry',
@@ -135,8 +135,7 @@ window.addEventListener('DOMContentLoaded', () => {
     element(id).addEventListener('click', () => { void act(id === 'folders-page' ? 'folders' : id) })
   }
   updateButton.addEventListener('click', () => {
-    const phase = state?.update.phase
-    const action = phase === 'available' ? 'download' : phase === 'downloaded' ? 'install' : 'check'
+    const action = state?.update.phase === 'downloaded' ? 'install' : 'check'
     void ipcRenderer.invoke('remote:update', action).catch(() => {
       updateButton.textContent = chinese ? '更新失败，重试' : 'Update failed. Retry'
     })

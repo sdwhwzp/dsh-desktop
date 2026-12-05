@@ -20,9 +20,11 @@ Windows 和 Mac 桌面包默认启用本机 Shell，新配对和已有目录重�
 
 ### 应用内更新
 
-点击窗口顶部的 **检查更新 → 下载更新 → 重启并更新**。应用也会在启动后和运行期间检查版本。重启前会停止本机目录操作，重启后使用原有登录状态、服务器设置和目录授权。Windows ZIP 版首次更新会询问是否安装到当前用户的应用目录，之后从安装版继续使用。
+应用在启动后 15 秒检查更新，运行期间每 6 小时检查一次。发现新版后自动在后台下载，检查或下载失败会在 5 分钟后重试，后续失败时逐步延长间隔，最长 6 小时。也可以点击顶部的 **检查更新** 立即检查。
 
-现有用户需先安装一次带更新功能的签名版本。macOS Apple Silicon 使用通过公证的 ZIP 更新包，Windows x64 使用带 Authenticode 签名的 NSIS 安装程序。应用从发布时内置的 HTTPS 地址 `/gateway/desktop/updates/` 读取更新，该地址独立于会话服务器设置。
+下载完成后，点击顶部的 **重启并更新** 安装。重启前会停止本机目录操作，重启后使用原有登录状态、服务器设置和目录授权。Windows ZIP 版首次更新会询问是否安装到当前用户的应用目录，之后从安装版继续使用。
+
+尚未内置更新源的版本需先安装一次支持应用内更新的版本。macOS Apple Silicon 使用通过公证的 ZIP 更新包。Windows x64 使用 NSIS 安装程序；配置发布者后安装包必须带匹配的 Authenticode 签名，未配置时仍自动检查并下载更新，但不校验代码签名。应用从发布时内置的 HTTPS 地址 `/gateway/desktop/updates/` 读取更新，该地址独立于会话服务器设置。
 
 ## 开发与打包
 
@@ -83,7 +85,7 @@ Electron 的应用数据目录 `tizhi-ai-desktop` 保存服务器设置、按服
 
 远程安装程序与原作者桌面端共用 `build/installer.nsh`。其中的 `customInstall` 宏只对 `dsh-desktop` 包生效：远程客户端不写入 HKLM 长路径策略、不弹出 UAC 提权添加 Defender 排除、也不删除 `dsh-desktop` 的会话标记；它只有数百个文件，数据目录为 `tizhi-ai-desktop`。
 
-通过后的构件 `tizhi-ai-desktop-windows-x64` 包含安装程序、源码提交、SHA-256 与验证结果，保留 30 天。构建签名版时，在 Actions 配置 `TIZHI_WINDOWS_PUBLISHER_NAME` 仓库变量和 `TIZHI_WINDOWS_CSC_LINK`、`TIZHI_WINDOWS_CSC_PASSWORD` 密钥。发布者名称须与 Authenticode 证书一致。签名版安装测试会核对安装包签名和应用内置的更新发布者。无签名构建继续提供手动安装。
+通过后的构件 `tizhi-ai-desktop-windows-x64` 包含安装程序、源码提交、SHA-256 与验证结果，保留 30 天。构建签名版时，在 Actions 配置 `TIZHI_WINDOWS_PUBLISHER_NAME` 仓库变量和 `TIZHI_WINDOWS_CSC_LINK`、`TIZHI_WINDOWS_CSC_PASSWORD` 密钥。发布者名称须与 Authenticode 证书一致。签名版安装测试会核对安装包签名和应用内置的更新发布者。未配置发布者时，安装包不签名，仍写入更新地址。
 
 发布更新时，将验证通过的 NSIS 程序或公证 ZIP 纳入网关安装包清单。对应条目的 `appVersion` 必须与包内 `package.json` 的版本一致，并高于该平台已发布的版本。保留已有发布目录，切换到新目录后检查候选平台的更新元数据和下载地址。
 
