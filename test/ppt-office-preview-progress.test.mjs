@@ -51,6 +51,18 @@ it.each([1,10,25])('publishes every page before its image batch returns, with a 
   expect(unzipSync(await readFile(path.join(root,'preview-deck.pptx')))['ppt/slides/slide1.xml']).toEqual(strToU8('Font context retained'));
 });
 
+it('publishes ordered pages when the renderer reports images only on completion', async () => {
+  const renderImages = mocks.images.getMockImplementation();
+  mocks.images.mockImplementation((args, signal) => renderImages(args, signal, async () => {}));
+  const published = [];
+  await renderOfficeTemplatePreview(project(10), root, 1920, 40, async page => {
+    published.push(await readFile(page.path, 'utf8'));
+    events.push(`published:${page.page}`);
+  });
+  expect(published).toEqual(Array.from({ length: 10 }, (_, index) => String(index + 1)));
+  expect(events.indexOf('returned:1')).toBeLessThan(events.indexOf('published:1'));
+});
+
 it('joins and disposes the next Office export when page publication fails',async()=>{
   let rejectNext;
   const original=mocks.render.getMockImplementation();

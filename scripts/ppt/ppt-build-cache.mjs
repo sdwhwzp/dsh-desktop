@@ -96,7 +96,7 @@ export async function planPptBuild({ outputRoot, nodeModulesRoot, fingerprint })
   }
   if (recorded !== fingerprint) return 'full'
   if (!await exists(path.join(outputRoot, 'packages', 'build.json'))) return 'full'
-  for (const name of PPT_PACKAGES) {
+  for (const name of [...PPT_PACKAGES, 'dsh-ppt-web']) {
     if (!await exists(path.join(outputRoot, 'packages', name, 'package.json'))) return 'full'
   }
   for (const name of PPT_PACKAGES) {

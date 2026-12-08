@@ -1,6 +1,6 @@
 # Maintained DSH PPT runtime
 
-Product packages: **`dsh-ppt`** (authoring/export) and **`dsh-ppt-composer`** (PPT button/template chooser). The repository keeps their maintained runtime seeds and generator inputs, while every dev, test, build and package run assembles complete distributions under the ignored `.build/ppt-runtime/packages/` staging root.
+Desktop ships **`dsh-ppt`** and **`dsh-ppt-composer`**. The **`dsh-ppt-web`** bundle packages the same authoring and template sources for the authenticated Web profile. The build assembles all three distributions under the ignored `.build/ppt-runtime/packages/` staging root.
 
 This directory maintains the distributed JavaScript extracted at Desktop base `9d4502f`; the complete original TypeScript source was not present. Original copyright notices and factual Kimi Slides research attribution remain in `THIRD_PARTY_NOTICES.md`. Renaming does not change provenance or establish legal clearance.
 
@@ -20,7 +20,7 @@ Every metadata/design record contains English and Chinese title/body fonts and p
 
 ## Build and install
 
-`npm run ppt:build` starts from an empty `.build/ppt-runtime/` directory, regenerates the ten Zara packs, restores the six maintained baseline packs from `scripts/ppt/base-templates/`, applies reviewed English translations, and expands all sixteen packs to twelve layouts each. It validates and renders the 192 English previews, hydrates the runtime clients/catalog, assembles both package directories, then atomically projects those directories into `node_modules` for local execution. It never writes generated templates, previews, archives or hash manifests back into tracked source paths. Every pack retains explicit English/Chinese font pairs. The two original experiments live in `scripts/ppt/rich-layouts.mjs`; the other composition plans and editable geometry live in `scripts/ppt/composition-library.mjs`.
+`npm run ppt:build` starts from an empty `.build/ppt-runtime/` directory, regenerates the ten Zara packs, restores the six maintained baseline packs from `scripts/ppt/base-templates/`, applies reviewed English translations, and expands all sixteen packs to twelve layouts each. It validates and renders the 192 English previews, assembles all three packages, and atomically projects the two Desktop packages into `node_modules` for local execution. It never writes generated templates, previews, archives or hash manifests back into tracked source paths. Every pack retains explicit English/Chinese font pairs. The two original experiments live in `scripts/ppt/rich-layouts.mjs`; the other composition plans and editable geometry live in `scripts/ppt/composition-library.mjs`.
 
 The step is skipped when nothing it reads has changed: `scripts/ppt/ppt-build-cache.mjs` fingerprints `packages/ppt-runtime/`, `scripts/ppt/`, the pipeline scripts and `package-lock.json`, and records the result in `.build/ppt-runtime/build-inputs.json`. When only `node_modules` was reinstalled, the staged packages are projected again without regenerating them. Set `DSH_PPT_FORCE_BUILD=1` to force a full rebuild.
 
@@ -49,6 +49,12 @@ The host stores source PPTX, editable PPTD pages, assets, previews and conversio
 `ppt_template_create_project` copies the selected personal template into a new confined workspace directory. The model then adapts that copy with the existing PPTD tools and exports through `pptd_render`. The saved source remains separate from generated task files. All conversion and copy operations use the existing bounded parser/compiler and host audit. Company template fidelity requires review of actual imported pages, particularly master elements and advanced Office objects. Product rules and evidence: [Personal PPT templates](../../docs/ppt-personal-templates.md).
 
 Generated templates, previews, package directories and build diagnostics live under ignored `.build/ppt-runtime/`. Validation evidence and temporary exports live under ignored `doc/ppt-remediation/`. Windows packaging and native Windows PowerPoint require their own runner/device validation.
+
+### Authenticated Web profile
+
+The `dsh-ppt-web` bundle requires a Web profile with the account gateway's session access and file upload policy. **PPT** opens the template chooser from the New Session row or the active composer. The server stores personal templates in the signed-in account's library and keeps each Session's selection separate. The Web authoring tools generate editable PPTX through PPTD.
+
+The bundle stores its data under `ppt-web` in the Harness home. Its upload limits default to 32 MiB and 40 source slides per file, with up to two simultaneous conversions per Host. The bundle contains the shared runtime and catalog assets.
 
 ### Layout refinement
 

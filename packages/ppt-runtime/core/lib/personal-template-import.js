@@ -7,14 +7,16 @@ import path from 'node:path';
  * Only progress and the resulting preview metadata cross IPC; source assets
  * stay in the host-owned library on disk.
  */
-export function runPersonalTemplateImport(job,onProgress,{timeoutMs=600000,maxHeapMiB=1536,signal}={}) {
+export function runPersonalTemplateImport(job,onProgress,{timeoutMs=600000,maxHeapMiB=1536,signal,accountScoped=false}={}) {
   if(!job||!path.isAbsolute(job.root)||typeof job.sessionId!=='string'||!job.sessionId||![job.uploadId,job.draftId].every(id=>/^[a-f0-9-]{36}$/.test(id))||!Number.isSafeInteger(job.maxSlides)||job.maxSlides<1||job.maxSlides>200)throw new Error('模板处理任务无效');
   if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||!Number.isSafeInteger(maxHeapMiB)||maxHeapMiB<32||maxHeapMiB>1536)throw new Error('模板处理预算无效');
   signal?.throwIfAborted();
   return new Promise((resolve,reject)=>{
     const child=fork(fileURLToPath(new URL('./personal-template-worker.js',import.meta.url)),[],{
       execArgv:[`--max-old-space-size=${maxHeapMiB}`],
-      env:{...process.env,ELECTRON_RUN_AS_NODE:'1'},
+      env:accountScoped ? Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|TMPDIR|TMP|TEMP|LANG|LC_[A-Z_]+|DSH_PPT_FONT_DIRECTORIES)$/iu.test(key)))
+        : {...process.env,ELECTRON_RUN_AS_NODE:'1'},
       stdio:['ignore','ignore','pipe','ipc']
     });
     let outcome,error,stderr='',stopTimer,memoryExceeded=false;

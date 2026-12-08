@@ -20,6 +20,7 @@ async function write(file: string, contents: string): Promise<void> {
 
 async function stageCompletedBuild(): Promise<void> {
   await write(path.join(outputRoot, 'packages', 'build.json'), '{}')
+  await write(path.join(outputRoot, 'packages', 'dsh-ppt-web', 'package.json'), '{}')
   for (const name of PPT_PACKAGES) {
     await write(path.join(outputRoot, 'packages', name, 'package.json'), '{}')
     await mkdir(path.join(nodeModulesRoot, name), { recursive: true })
@@ -98,7 +99,7 @@ describe('PPT build plan', () => {
   it('rebuilds when a staged package or the build manifest is missing', async () => {
     await stageCompletedBuild()
     await recordPptBuild({ outputRoot, nodeModulesRoot, fingerprint: 'f1' })
-    await rm(path.join(outputRoot, 'packages', 'dsh-ppt'), { recursive: true })
+    await rm(path.join(outputRoot, 'packages', 'dsh-ppt-web'), { recursive: true })
     expect(await planPptBuild({ outputRoot, nodeModulesRoot, fingerprint: 'f1' })).toBe('full')
 
     await stageCompletedBuild()

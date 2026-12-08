@@ -97,16 +97,17 @@ try {
 
   const packages = {}
   const packageStages = []
-  for (const kind of ['core', 'adapter']) {
-    const packageName = kind === 'core' ? 'dsh-ppt' : 'dsh-ppt-composer'
+  for (const kind of ['core', 'adapter', 'web']) {
+    const packageName = { core: 'dsh-ppt', adapter: 'dsh-ppt-composer', web: 'dsh-ppt-web' }[kind]
     const stage = path.join(outputRoot, packageName)
-    await fs.cp(path.join(root, kind), stage, {
+    const source = kind === 'web' ? path.join(outputRoot, 'dsh-ppt') : path.join(root, kind)
+    await fs.cp(source, stage, {
       recursive: true,
       filter: source => !path.basename(source).startsWith('._') && path.basename(source) !== '.DS_Store' && path.basename(source) !== 'node_modules'
     })
-    await fs.cp(path.join(root, 'upstream'), path.join(stage, 'licenses'), { recursive: true })
+    if (kind !== 'web') await fs.cp(path.join(root, 'upstream'), path.join(stage, 'licenses'), { recursive: true })
 
-    let client = await fs.readFile(path.join(stage, 'lib/client.js'), 'utf8')
+    let client = await fs.readFile(path.join(root, kind === 'core' ? 'core' : 'adapter', 'lib/client.js'), 'utf8')
     if (!client.includes('/* PERSONAL_TEMPLATE_MANAGER */')) throw Error('Missing personal template client marker')
     let manager = await fs.readFile(path.join(root, 'client/personal-template-manager.js'), 'utf8')
     if (!client.includes('/* GENERATED_PPT_PREVIEWS */ {}')) throw Error('Missing preview insertion marker')
@@ -119,6 +120,25 @@ try {
       minifyWhitespace: true, minifySyntax: true, minifyIdentifiers: true, keepNames: true, target: 'es2022'
     })).code
     client = client.replace('/* PERSONAL_TEMPLATE_MANAGER */', () => compiledManager)
+    if (kind !== 'core') {
+      client = client.replace('"__DSH_PPT_TARGET__"', JSON.stringify(kind === 'web' ? 'web' : 'desktop'))
+      const webComposerSource = kind === 'web' ? await fs.readFile(path.join(root, 'client/web-composer.js'), 'utf8') : ''
+      client = client.replace('/* WEB_PPT_COMPOSER */', () => webComposerSource)
+    }
+    if (kind === 'web') {
+      client = client.replace('id: "dsh-ppt-composer"', 'id: "dsh-ppt-web"')
+      client = client.replace('"@deepseek-ai/dsh-client-ui-primitives/client"', '"@deepseek-ai/dsh-client-ui-primitives"')
+      const manifestPath = path.join(stage, 'package.json')
+      const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'))
+      manifest.name = packageName
+      manifest.description = 'Account-scoped DSH presentation authoring for Web'
+      manifest.main = 'lib/web.js'
+      manifest.types = 'lib/types/web.d.ts'
+      manifest.exports['.'] = { types: './lib/types/web.d.ts', default: './lib/web.js' }
+      delete manifest.bin
+      await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+      await fs.copyFile(path.join(root, 'adapter/web.patch.yml'), path.join(stage, 'cordis.patch.yml'))
+    }
     // Keep the loader's bindings and public component names while compacting
     // the complete client, including version-branch contributions.
     client = (await transform(client, { minifyWhitespace: true, target: 'es2022' })).code
@@ -143,7 +163,7 @@ try {
       }
     }
 
-    packageStages.push({ packageName, source: stage })
+    if (kind !== 'web') packageStages.push({ packageName, source: stage })
     packages[kind] = {
       name: packageName,
       path: path.relative(process.cwd(), stage).split(path.sep).join('/')

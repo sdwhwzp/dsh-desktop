@@ -88,7 +88,7 @@ function TemplatePreviewCard({ template, selected, choose, client, t }) {
   const request = react.useRef(0);
   const titleId = react.useId();
   const staticPages = FULL_TEMPLATE_PREVIEWS[template.id] ?? template.previewImages ?? [];
-  const detailedPersonal = template.origin === 'personal' && client.bound === true;
+  const detailedPersonal = template.origin === 'personal' && (client.bound === true || client.web);
   const slides=personalPreviewSlides(template);
   const count = detailedPersonal ? slides.length : staticPages.length;
   const cacheKey=slide=>`${template.previewVersion ?? 0}:${slide}`;

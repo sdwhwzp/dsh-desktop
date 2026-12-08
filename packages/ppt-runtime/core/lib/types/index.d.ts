@@ -15,6 +15,12 @@ export interface Config {
     maxDecksPerSession?: number;
     /** Maximum recent activity records retained in session state. */
     maxActivities?: number;
+    /** Maximum bytes in one account-scoped template upload. */
+    maxUploadBytes?: number;
+    /** Maximum source slides in a Web template. */
+    maxPersonalTemplateSlides?: number;
+    /** Maximum concurrent account-scoped template conversions on this Host. */
+    maxConcurrentImports?: number;
     /** Absolute DSH PPT Skill override. The package-bundled Skill is the default. */
     pptSkillRoot?: string;
 }
@@ -22,6 +28,8 @@ export interface Config {
 export declare const Config: z<Config>;
 /** Compose storage, browser RPC, and bounded model tools. */
 export declare function apply(ctx: Context, config: Config): Promise<void>;
+/** Compose authenticated Web storage, browser RPC and bounded model tools. */
+export declare function applyWeb(ctx: Context, config: Required<Pick<Config, 'root' | 'maxUploadBytes' | 'maxPersonalTemplateSlides' | 'maxConcurrentImports'>> & Config): void;
 export type { PptService } from './ppt-service.ts';
 export { installWebModePolicy, type PresentationModeState } from '../web-mode-policy.js';
 export {

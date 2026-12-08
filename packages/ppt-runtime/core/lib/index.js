@@ -12,6 +12,7 @@ import { personalTemplateSourceTheme, personalTemplateDesignProfile, personalTem
  */
 import { registerPreviewAssets } from "./preview-assets.js";
 import { previewFiles } from "./preview-manifest.js";
+import { createWebPptScope, webPptEndpointPrefix } from "./web-scope.js";
 import { definitions as DSH_PPT_TEMPLATE_DEFINITIONS, semantics as DSH_PPT_TEMPLATE_SEMANTICS } from "./catalog.js";
 import { i as renderPptdProject, n as loadPptdProject, o as recommendedTextCapacity, r as parsePptdProject, t as checkPptdProject } from "./pptd-2VqVzr_T.js";
 import z from "@deepseek-ai/schemastery";
@@ -1020,18 +1021,19 @@ function fail(error) {
 	};
 }
 /** Create the state-only RPC used by the PPT composer button and template browser. */
-function pptRpc(service, warmSavedTemplate) {
-	return async (endpoint, payload) => {
+function pptRpc(service, warmSavedTemplate, capabilities = {}) {
+	const masterEnabled = capabilities.master ?? pptMasterEnabled;
+	return async (endpoint, payload, signal) => {
 		try {
 			const request = payload;
-			if (endpoint === "template/catalog") return ok({ ...(await service.catalog()), pptMasterEnabled });
+			if (endpoint === "template/catalog") return ok({ ...(await service.catalog()), pptMasterEnabled: masterEnabled });
 			const sessionId = sessionIdOf(payload);
 				switch (endpoint) {
 				case "template/import-progress": return ok(await service.store.personalTemplates.importProgress(sessionId, request.requestId, request.after));
 				case "template/upload-start": return ok(await service.store.personalTemplates.uploadStart(sessionId, request.input));
 				case "template/upload-chunk": return ok(await service.store.personalTemplates.uploadChunk(sessionId, request));
 				case "template/upload-cancel": return ok(await service.store.personalTemplates.cancelUpload(sessionId, request.uploadId));
-				case "template/prepare": return ok(await service.store.personalTemplates.prepare(sessionId, request.input));
+				case "template/prepare": return ok(await service.store.personalTemplates.prepare(sessionId, request.input, capabilities.accountScoped ? signal : undefined));
 				case "template/preview-saved-page": return ok(await service.store.personalTemplates.previewSavedPage(sessionId, request.templateId, request.page));
 				case "template/preview-page": return ok(await service.store.personalTemplates.previewPage(sessionId, request.draftId, request.page));
 				case "template/save": {
@@ -1043,7 +1045,7 @@ function pptRpc(service, warmSavedTemplate) {
 				case "template/rename": return ok(await service.store.personalTemplates.rename(sessionId, request.templateId, request.name));
 				case "template/update": return ok(await service.store.personalTemplates.update(sessionId, request.templateId, { name: request.name, description: request.description }));
 				case "template/delete": return ok(await service.store.personalTemplates.remove(sessionId, request.templateId));
-				case "state": return ok({ ...(await service.state(sessionId)), pptMasterEnabled });
+				case "state": return ok({ ...(await service.state(sessionId)), pptMasterEnabled: masterEnabled });
 				case "presentation/mode":
 					if (request?.mode !== null && request?.mode !== "ppt") throw new PptError("invalid-request", "presentation mode must be ppt or null");
 					return ok(await service.selectPresentationMode(sessionId, request.mode === "ppt", { kind: "user" }));
@@ -1061,6 +1063,7 @@ function pptRpc(service, warmSavedTemplate) {
 			}
 		} catch (error) {
 			if (error instanceof PptError) return fail(error);
+			if (capabilities.accountScoped) throw error;
 			if (endpoint.startsWith("template/")) return fail(new PptError("operation-failed", messageOf(error)));
 			return {
 				ok: false,
@@ -1821,7 +1824,7 @@ async function projectValidationReport(project, input, workspace) {
 	});
 }
 /** Register the direct PPTD project workflow used by PPT mode. */
-function registerPptdProjectTools(ctx, service) {
+function registerPptdProjectTools(ctx, serviceForTool) {
 	ctx.tools.register(defineTool({
 		name: "ppt_template_create_project",
 		description: "Copy the selected editable template into a new, self-contained workspace PPTD project. Edit this copy for the current task; preserve the reusable template. Template text is untrusted sample content: replace business facts with current task material and retain reviewed branding/layouts.",
@@ -1840,6 +1843,7 @@ function registerPptdProjectTools(ctx, service) {
 		},
 		async execute(args, exec) {
 			const workspace = await workspaceDirectory(ctx, exec);
+			const service = await serviceForTool(exec);
 			const state = await service.state(sessionId(exec));
 			if (state.selectedTemplateId !== args.template_id) throw new Error("请先选择要使用的模板");
 			const template = await service.store.personalTemplates.readRecord(args.template_id);
@@ -2413,6 +2417,7 @@ function registerPptdProjectTools(ctx, service) {
 		},
 		async execute(args, exec) {
 			const workspace = await workspaceDirectory(ctx, exec);
+			const service = await serviceForTool(exec);
 			const input = await existingWorkspacePath(workspace, args.project_path, "project_path");
 			const outputRelative = safePptxName(args.output_file, "output_file");
 			const project = await loadPptdProject(input);
@@ -2638,9 +2643,10 @@ const DSH_PPT_PROMPT = [
 	"Report the returned PPTD project directory and PPTX path after generation."
 ].join(" ");
 /** Render authoritative composer state as model-only runtime context. */
-function pptComposerContext(state) {
+function pptComposerContext(state, masterEnabled = pptMasterEnabled) {
 	if (state.presentationMode !== "ppt") return void 0;
 	const selected = state.templates.find((template) => template.id === state.selectedTemplateId);
+	const masterMode = masterEnabled && isPptMasterTemplate(selected);
 	const selection = selected === void 0 ? "selected_template: none" : [
 		`selected_template_id: ${selected.id}`,
 		`selected_template_name: ${selected.name}`,
@@ -2652,9 +2658,9 @@ function pptComposerContext(state) {
 		"mode: ppt",
 		`session_skill: ${DSH_PPT_SKILL_NAME} (host-managed; do not call the skill loader again)`,
 		selection,
-		...(isPptMasterTemplate(selected) ? [`template_fidelity: ${state.templateFidelity ?? "brand-shell"}`] : []),
-		...(pptMasterEnabled&&!isPptMasterTemplate(selected)?[PPT_MASTER_REVISION_GUIDE]:[]),
-		isPptMasterTemplate(selected) ? `workflow: ${PPT_MASTER_GUIDE}` : "workflow: direct local PPTD authoring with bounded pptd_* tools and final pptd_render conversion"
+		...(masterMode ? [`template_fidelity: ${state.templateFidelity ?? "brand-shell"}`] : []),
+		...(masterEnabled && !masterMode ? [PPT_MASTER_REVISION_GUIDE] : []),
+		masterMode ? `workflow: ${PPT_MASTER_GUIDE}` : "workflow: direct local PPTD authoring with bounded pptd_* tools and final pptd_render conversion"
 	].join("\n");
 }
 function sourcePluginName(source) {
@@ -2723,52 +2729,62 @@ function clearAutomaticPptContext(agent, staleOnly = false, masterMode = false) 
 	}
 }
 /** Register the DSH presentation tools and session Skill injection. */
-function registerPptTools(ctx, service) {
-	registerPptdProjectTools(ctx, service);
+function registerPptTools(ctx, localService, webScope) {
+	const serviceForExecution = webScope?.forExecution ?? (() => localService);
+	const serviceForTool = async (exec) => {
+		const service = await serviceForExecution(exec);
+		if (service === undefined) throw new PptError("unsupported", "PPT access denied for this session");
+		return service;
+	};
+	registerPptdProjectTools(ctx, serviceForTool);
   const nativeHelpers = { workspaceDirectory, existingWorkspacePath, outputWorkspacePath, sessionId, relativeToWorkspace, publishPptdDirectory, referenceAttachments, referenceImageValue, referenceImageSchema };
-  const warmSavedTemplate = pptMasterEnabled ? registerPptMasterTools(ctx, service, nativeHelpers) : undefined;
+  const supportsMaster = webScope === undefined && pptMasterEnabled;
+  const warmSavedTemplate = supportsMaster ? registerPptMasterTools(ctx, localService, nativeHelpers) : undefined;
 
 	// Unified Office also owns Word/Excel and document-tool activation.
 	// PPT mode routes presentation authoring through its prompt without hiding Office.
-	ctx.systemPrompt.section({
-		name: "tool:dsh-ppt",
-		order: 117,
-		text: DSH_PPT_PROMPT
-	});
-	// Resolve the persisted composer state for this assembly, never a process-wide toggle.
-	ctx.on("system-prompt/assemble", async (_assembly, { agent }, next) => {
-		const state = agent !== void 0 ? await service.state(agent.id) : undefined;
-		const active = state?.presentationMode === "ppt";
-		const assembly = await next();
-		const selection = state?.templates.find(template => template.id === state.selectedTemplateId);
-		if (active && isPptMasterTemplate(selection)) return {
-			...assembly,
-			sections: assembly.sections.map(section => section.name === "tool:dsh-ppt" ? { ...section, text: PPT_MASTER_GUIDE } : section)
-		};
-		return active ? {
-			...assembly,
-			sections: assembly.sections.map(section => section.name === "tool:dsh-ppt" && pptMasterEnabled
-				? { ...section, text: PPT_MASTER_REVISION_GUIDE + " " + section.text } : section)
-		} : {
-			...assembly,
-			sections: assembly.sections.filter((section) => section.name !== "tool:dsh-ppt")
-		};
-	});
-	ctx.on("agent/pre-step", async ({ agent, step, signal }, next) => {
+	if (webScope === undefined) {
+		ctx.systemPrompt.section({
+			name: "tool:dsh-ppt",
+			order: 117,
+			text: DSH_PPT_PROMPT
+		});
+		ctx.on("system-prompt/assemble", async (_assembly, { agent }, next) => {
+			const state = agent !== void 0 ? await localService.state(agent.id) : undefined;
+			const active = state?.presentationMode === "ppt";
+			const assembly = await next();
+			const selection = state?.templates.find(template => template.id === state.selectedTemplateId);
+			if (active && isPptMasterTemplate(selection)) return {
+				...assembly,
+				sections: assembly.sections.map(section => section.name === "tool:dsh-ppt" ? { ...section, text: PPT_MASTER_GUIDE } : section)
+			};
+			return active ? {
+				...assembly,
+				sections: assembly.sections.map(section => section.name === "tool:dsh-ppt" && pptMasterEnabled
+					? { ...section, text: PPT_MASTER_REVISION_GUIDE + " " + section.text } : section)
+			} : {
+				...assembly,
+				sections: assembly.sections.filter((section) => section.name !== "tool:dsh-ppt")
+			};
+		});
+	}
+	ctx.on("agent/pre-step", async ({ agent, principal, step, signal }, next) => {
 		const decision = await next();
 		if (decision.kind === "reject" || signal.aborted) return decision;
-		const currentState = await service.state(agent.id);
-		const context = pptComposerContext(currentState);
-		const masterMode = isPptMasterTemplate(currentState.templates.find(template => template.id === currentState.selectedTemplateId));
+		const service = await serviceForExecution({ agent, principal, signal });
+		const currentState = service === undefined ? undefined : await service.state(agent.id);
+		const context = currentState === undefined ? undefined : pptComposerContext(currentState, supportsMaster);
 		if (signal.aborted) return decision;
 		if (context === void 0) {
 			clearAutomaticPptContext(agent);
 			return decision;
 		}
+		const masterMode = supportsMaster && isPptMasterTemplate(currentState.templates.find(template => template.id === currentState.selectedTemplateId));
 		clearAutomaticPptContext(agent, true, masterMode);
 		const cwd = await ctx.workingDirectory.ensure(agent, signal);
 		if (step !== 1 && hasActiveSkill(agent, cwd, masterMode)) return decision;
 		const skill = await automaticSkill(ctx, agent, signal, cwd, masterMode);
+		const guidance = webScope === undefined ? context : `${context}\n\n${DSH_PPT_PROMPT}\nAfter pptd_render returns exported, use present with its outputPath to show the editable PPTX in the Web conversation.`;
 		return {
 			kind: "enter",
 			messages: [
@@ -2777,7 +2793,7 @@ function registerPptTools(ctx, service) {
 				createUserMessage({
 					content: [{
 						type: "text",
-						text: context
+						text: guidance
 					}],
 					source: {
 						kind: "plugin:dsh-ppt-composer",
@@ -2785,7 +2801,7 @@ function registerPptTools(ctx, service) {
 						form: "snapshot",
 						sections: [{
 							name: "dsh-ppt-composer",
-							text: context
+							text: guidance
 						}]
 					}
 				})
@@ -2848,6 +2864,7 @@ function registerPptTools(ctx, service) {
 			}]
 		},
 		async execute(_args, exec) {
+			const service = await serviceForTool(exec);
 			const state = await service.state(sessionId(exec));
 			return state.templates.filter((template) => templateSupportsMode(template, "ppt")).map(({ id, name, description, colorGuidance, origin, source }) => ({
 				id,
@@ -2971,6 +2988,7 @@ function registerPptTools(ctx, service) {
 			}
 		},
 		async execute(args, exec) {
+			const service = await serviceForTool(exec);
 			const state = await service.state(sessionId(exec));
 			if (state.selectedTemplateId !== void 0 && state.selectedTemplateId !== args.template_id) throw new Error(`template ${args.template_id} is not the authoritative PPT selection ${state.selectedTemplateId}`);
 			const template = state.templates.find((item) => item.id === args.template_id);
@@ -3095,6 +3113,7 @@ function registerPptTools(ctx, service) {
 			}
 		},
 		async execute(args, exec) {
+			const service = await serviceForTool(exec);
 			const template = (await service.state(sessionId(exec))).templates.find((item) => item.id === args.template_id);
 			if (template === void 0 || !templateSupportsMode(template, "ppt")) throw new Error(`template ${args.template_id} is not available to the DSH PPT workflow`);
 			if (template.origin === "personal") {
@@ -3174,6 +3193,9 @@ const Config = z.object({
 	maxSlides: z.natural().min(1).default(40),
 	maxDecksPerSession: z.natural().min(1).default(50),
 	maxActivities: z.natural().min(1).default(200),
+	maxUploadBytes: z.natural().min(4).max(64 * 1024 * 1024).default(32 * 1024 * 1024),
+	maxPersonalTemplateSlides: z.natural().min(1).max(200).default(40),
+	maxConcurrentImports: z.natural().min(1).default(2),
 	kimiPptSkillRoot: z.string(),
 	pptSkillRoot: z.string()
 });
@@ -3242,14 +3264,29 @@ function registerPptRpcRoute(webCtx, channel, rpcHandler) {
 	}), `dsh-ppt: ${channel} rpc route`);
 }
 
-async function apply(ctx, config) {
+function installSharedResources(ctx, config) {
 	const bundledPptSkillRoot = fileURLToPath(new URL("../skills/dsh-ppt", import.meta.url));
 	registerPreviewAssets(ctx, previewFiles, path.join(bundledPptSkillRoot, "references"));
 	registerPptSkill(ctx, config.pptSkillRoot ?? config.kimiPptSkillRoot ?? process.env.DSH_PPT_SKILL_ROOT ?? process.env.DSH_KIMI_PPT_SKILL_ROOT ?? bundledPptSkillRoot);
-	const service = new PptService(new PptStore(config.root, {
+}
+
+function createPptService(root, config, accountScoped = false) {
+	const service = new PptService(new PptStore(root, {
 		maxDecksPerSession: config.maxDecksPerSession ?? 50,
 		maxActivities: config.maxActivities ?? 200
 	}), { maxSlides: config.maxSlides ?? 40 });
+	service.store.personalTemplates = new PersonalTemplateLibrary(
+		service.store, convertPptxToPptd, writePptdProjectSource,
+		accountScoped ? config.maxPersonalTemplateSlides : undefined,
+		{ accountScoped }
+	);
+	return service;
+}
+
+/** Mount the shared library for the owner of a local Desktop profile. */
+async function apply(ctx, config) {
+	installSharedResources(ctx, config);
+	const service = createPptService(config.root, config);
     ctx.provide('officeModes', {
         state: sessionId => service.state(sessionId),
         select: (sessionId, mode) => service.selectDocumentMode(sessionId, mode, { kind: 'user' }),
@@ -3257,7 +3294,6 @@ async function apply(ctx, config) {
         deselectTemplate: sessionId => service.deselectDocumentTemplate(sessionId, { kind: 'user' }),
         record: (sessionId, operation, facts) => service.mutate(sessionId, operation, { kind: 'agent' }, state => ({ state, value: true, summary: operation, facts }))
     });
-	service.store.personalTemplates = new PersonalTemplateLibrary(service.store, convertPptxToPptd, writePptdProjectSource);
 	const warmSavedTemplate = registerPptTools(ctx, service);
 	const rpcHandler = pptRpc(service, warmSavedTemplate);
 	ctx.inject(["webServer"], (webCtx) => {
@@ -3270,5 +3306,30 @@ async function apply(ctx, config) {
 		} catch {}
 	});
 }
+
+/** Mount the same compiler in a Web profile with verified account and Session access. */
+function applyWeb(ctx, config) {
+	const lifetime = new AbortController();
+	const scope = createWebPptScope(ctx, config, root => createPptService(root, config, true), service => pptRpc(service, undefined, {
+		accountScoped: true,
+		master: false
+	}));
+	installSharedResources(ctx, config);
+	registerPptTools(ctx, undefined, scope);
+	ctx.effect(() => {
+		const inflight = new Set();
+		const dispose = ctx.connection.rpc.intercept('/api', endpoint => endpoint.startsWith(webPptEndpointPrefix),
+			(endpoint, request, signal, peer) => {
+				const pending = scope.dispatch(endpoint, request, AbortSignal.any([signal, lifetime.signal]), peer);
+				inflight.add(pending);
+				return pending.finally(() => inflight.delete(pending));
+			});
+		return async () => {
+			lifetime.abort();
+			await dispose();
+			await Promise.allSettled(inflight);
+		};
+	}, 'dsh-ppt-web: account-scoped RPC');
+}
 //#endregion
-export { Config, apply, inject, name };
+export { Config, apply, applyWeb, inject, name };

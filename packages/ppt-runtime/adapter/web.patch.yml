@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-ppt-web
+      name: dsh-ppt-web
+      config:
+        root: !!js dshHomePath('ppt-web')
