@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
 		let react = require("react");
 		let _deepseek_ai_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives/client");
 		let react_jsx_runtime = require("react/jsx-runtime");
+		const webComposer = "__DSH_PPT_TARGET__" === "web";
 		//#region ../office-ppt/src/protocol.ts
 		/**
 		* Resolve workflow availability while preserving compatibility with older extracted templates.
@@ -276,6 +277,7 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 						try {
 							await client.call("template/select", { templateId: staged.selectedId, mode: "ppt" });
 						} catch (reason) {
+							if (client.web) throw reason;
 							await client.call("presentation/mode", { mode: "ppt" });
 							this.update(sessionId, (current) => ({
 								...current,
@@ -313,6 +315,7 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 						engaged: true,
 						error: reason instanceof Error ? reason.message : String(reason)
 					}));
+					if (client.web) throw reason;
 					this.clearStaged();
 					this.adopted.add(sessionId);
 					return "failed";
@@ -937,7 +940,7 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 				if (!templateCategories.includes(category)) setCategory("all");
 			}, [category, templateCategories]);
 			(0, react.useLayoutEffect)(() => {
-				if (placement === "trigger") return;
+				if (placement === "trigger" || placement === "web") return;
 				const root = modeRootRef.current;
 				const panel = templatePanelRef.current;
 				if (state.activeMode === null || root === null || panel === null) return;
@@ -997,7 +1000,7 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 						onClick: togglePpt,
 						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(DesktopPptIcon, {}), t("mode.label")]
 					})
-				}), state.activeMode !== null && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				}), (placement === "web" || state.activeMode !== null) && /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
 					ref: templatePanelRef,
 					className: OfficePptHero_module_css_default.templatePanel,
 					"data-office-ppt-template-panel": "",
@@ -1030,7 +1033,7 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 						className: OfficePptHero_module_css_default.templateViewport,
 						"data-office-ppt-template-viewport": "",
 						"data-native-wheel-owner": "",
-						children: [(category === "all" || category === "personal") && react.createElement(PersonalTemplateManager, { key: sessionId, client, mode, sessionId, state, choose, t, mutable: client.bound === true, builtInCards: category === "all" ? visibleTemplates.map(template => react.createElement(TemplatePreviewCard, { key: template.id, template, selected: template.id === state.selectedId, choose, client, t })) : [] }), state.error !== "" && state.templates.length > 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						children: [(category === "all" || category === "personal") && react.createElement(PersonalTemplateManager, { key: sessionId, client, mode, sessionId, state, choose, t, mutable: client.bound === true || client.web, builtInCards: category === "all" ? visibleTemplates.map(template => react.createElement(TemplatePreviewCard, { key: template.id, template, selected: template.id === state.selectedId, choose, client, t })) : [] }), state.error !== "" && state.templates.length > 0 && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 							className: OfficePptHero_module_css_default.templateError,
 							role: "alert",
 							children: state.error
@@ -1113,6 +1116,12 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 			"opening.next": "下一页",
 			"opening.page": "第 {page} 页，共 {total} 页",
 			"templates.title": "选择模板",
+			"web.enable": "使用 PPT 模式",
+			"web.disable": "退出 PPT 模式",
+			"web.denied": "当前账号没有此操作权限，请联系管理员",
+			"web.uploadLimit": "PPTX 文件超过上传大小限制，请缩小后重试",
+			"web.busy": "模板正在排队处理，请稍后重试",
+			"web.failed": "PPT 操作失败，请重试",
             "templates.migrated": "原模板已下架，已切换为工程蓝图。已有文件不受影响。",
 			"templates.categories": "模板分类",
 			"templates.empty": "该分类下还没有模板",
@@ -1223,6 +1232,12 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 			"opening.next": "Next page",
 			"opening.page": "Page {page} of {total}",
 			"templates.title": "Select template",
+			"web.enable": "Use PPT mode",
+			"web.disable": "Exit PPT mode",
+			"web.denied": "Your account cannot perform this action. Contact your administrator.",
+			"web.uploadLimit": "The PPTX file exceeds the upload limit. Reduce its size and try again.",
+			"web.busy": "Template processing is busy. Try again shortly.",
+			"web.failed": "The PPT operation failed. Try again.",
             "templates.migrated": "The previous template was retired. Engineering Blueprint is selected; existing files are unchanged.",
 			"templates.categories": "Template categories",
 			"templates.empty": "No templates in this category",
@@ -1332,20 +1347,37 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
         function announcePptMode(sessionId) {
             window.dispatchEvent(new CustomEvent('dsh-office-mode-change', { detail: { sessionId, origin: 'ppt' } }));
         }
-		function createOfficePptClient(rpc, sessionId) {
+		function createOfficePptClient(rpc, sessionId, web) {
 			const bound = typeof sessionId === "string" && sessionId.trim().length > 0;
-			return { bound, async call(endpoint, payload = {}, signal) {
+			let selection;
+			async function request(endpoint, payload, signal) {
 				const route = !bound && (endpoint === "state" || endpoint === "template/catalog") ? "template/catalog" : endpoint;
-				if (!bound && route !== "template/catalog") throw new Error("PPT session is not ready");
-				const outer = await rpc.call("/dsh-ppt", route, bound ? { sessionId, ...payload } : {}, signal);
+				if (web === undefined && !bound && route !== "template/catalog") throw new Error("PPT session is not ready");
+				const args = bound ? { ...payload, sessionId } : web === undefined ? {} : { ...payload, draftScope: web.draftScope };
+				const outer = await rpc.call(web === undefined ? "/dsh-ppt" : "/api", web === undefined ? route : `dsh-ppt/${route}`, args, signal);
 				if (!outer.ok) throw new Error(outer.error.message);
 				const raw = outer.value;
 				if (raw === null || typeof raw !== "object" || !("status" in raw)) throw new Error("Office PPT returned an invalid response");
 				const inner = raw;
-				if (inner.status === "error") throw new Error(inner.error.message);
+				if (inner.status === "error") {
+					const key = ({ forbidden: "web.denied", "limit-exceeded": "web.uploadLimit", busy: "web.busy" })[inner.error.code] ?? "web.failed";
+					throw new Error(web === undefined ? inner.error.message : web.t(key));
+				}
 				if (!bound && endpoint === "state") return { templates: inner.data?.templates ?? [], selectedTemplateId: null, presentationMode: null };
 				return inner.data;
-			} };
+			}
+			return {
+				bound, web: web !== undefined,
+				settleSelection: () => selection,
+				call(endpoint, payload = {}, signal) {
+					if (web === undefined || !bound || !["template/select", "template/deselect", "presentation/mode"].includes(endpoint)) {
+						return request(endpoint, payload, signal);
+					}
+					const pending = (selection ?? Promise.resolve()).catch(() => {}).then(() => request(endpoint, payload, signal));
+					selection = pending;
+					return pending;
+				}
+			};
 		}
 		//#endregion
 		//#region ../office-ppt/src/client/standard.ts
@@ -1457,11 +1489,13 @@ button[data-desktop-ppt]:focus-visible{outline:2px solid var(--dsw-alias-label-p
 		}
 		//#endregion
 		//#region src/client/index.ts
+		/* WEB_PPT_COMPOSER */
 		/** Required standard browser services. */
 		const inject = standardInject;
 		/** Mount the selected template in the reference rail and the chooser below the Composer card. */
 		function apply(ctx) {
-			applyStandard(ctx);
+			if (webComposer) applyWebComposer(ctx);
+			else applyStandard(ctx);
 		}
 		//#endregion
 		exports.apply = apply;

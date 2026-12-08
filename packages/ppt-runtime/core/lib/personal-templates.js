@@ -62,12 +62,13 @@ export class PersonalTemplateLibrary {
   tail = Promise.resolve();
   imports = new Map();
   fontAccess;
-  constructor(store, convert, writeSource, maxSlides = MAX_PERSONAL_TEMPLATE_SLIDES) {
+  constructor(store, convert, writeSource, maxSlides = MAX_PERSONAL_TEMPLATE_SLIDES, { accountScoped = false } = {}) {
     this.store = store;
     this.root = path.join(store.root, 'personal-templates');
     this.convert = convert;
     this.writeSource = writeSource;
     this.maxSlides = maxSlides;
+    this.accountScoped = accountScoped;
     this.uploads = new PersonalTemplateUploads(this);
   }
   async locked(work) {
@@ -184,16 +185,17 @@ export class PersonalTemplateLibrary {
       return { uploadId };
     }));
   }
-  async prepare(sessionId, input) {
+  async prepare(sessionId, input, signal) {
+    signal?.throwIfAborted();
     const requestId=input?.requestId ?? randomUUID();
     if(!DRAFT.test(requestId)) throw new Error('处理标识无效');
     for(const [id,job] of this.imports) if(job.status!=='processing' && Date.now()-job.startedAt>3600000) this.imports.delete(id);
     if(this.imports.has(requestId)||this.imports.size>=32) throw new Error('请稍后重新处理模板');
     const progress={session:hash(sessionId),startedAt:Date.now(),total:0,pages:[],status:'processing',
       uploadId:input?.uploadId,draftId:randomUUID(),controller:new AbortController()};
+    const importSignal = signal === undefined ? progress.controller.signal : AbortSignal.any([signal, progress.controller.signal]);
     this.imports.set(requestId,progress);
     try { return await this.locked(() => this.audit(sessionId, 'prepare-personal-template', async () => {
-      progress.controller.signal.throwIfAborted();
       let uploadId=input?.uploadId;
       if(uploadId===undefined) {
         const fileName=personalTemplateFileName(input?.fileName),bytes=decodeTemplateBase64(input?.base64);
@@ -206,18 +208,19 @@ export class PersonalTemplateLibrary {
       const upload=await this.uploads.record(sessionId,uploadId);
       progress.uploadId=uploadId;
       const draftId=progress.draftId;
-      if((await lstat(upload.file)).size!==upload.record.size)throw new Error('请完成文件上传后再处理模板');
+      if(!importSignal.aborted && (await lstat(upload.file)).size!==upload.record.size)throw new Error('请完成文件上传后再处理模板');
       try {
-        await this.ensureFontAccess(progress.controller.signal);
-        progress.controller.signal.throwIfAborted();
+        importSignal.throwIfAborted();
+        await this.ensureFontAccess(importSignal);
+        importSignal.throwIfAborted();
         const result=await runPersonalTemplateImport({root:this.store.root,sessionId,uploadId,draftId,maxSlides:this.maxSlides}, update=>{
           progress.total=update.total;
           if(update.page)progress.pages.push(update.page);
-        }, {signal:progress.controller.signal});
-        progress.controller.signal.throwIfAborted();
+        }, {signal:importSignal, accountScoped:this.accountScoped});
+        importSignal.throwIfAborted();
         return result;
       } catch(error) {await rm(path.join(this.root,'drafts',draftId),{recursive:true,force:true});throw error;} finally {await rm(upload.directory,{recursive:true,force:true});}
-    })); } finally { progress.status=progress.controller.signal.aborted?'cancelled':'finished';progress.startedAt=Date.now(); }
+    })); } finally { progress.status=importSignal.aborted?'cancelled':'finished';progress.startedAt=Date.now(); }
   }
   /** Runs inside the host-owned import process, under the parent's policy/audit lock. */
   async prepareSource(sessionId,input,progress,signal) {
