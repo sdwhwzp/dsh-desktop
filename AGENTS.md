@@ -118,3 +118,10 @@ git diff --check
 - 涉及启动、IPC、UI、安装迁移、更新或打包，补充对应真实流程验收。Windows 路径/进程/安装行为必须有 Windows 验证；其他平台通过不能代替。
 - 发版遵循 release runbook 和目标原生构建脚本，不绕过 `verify-target`。PR 检查通过或本地打包成功不等于正式发布。
 - 交付写清改动、原因、实际运行的检查、未完成的验收与限制。不得把尚未执行的检查写成通过。
+
+# 浏览器与测试规则
+
+1. 禁止以任何方式启动 Google Chrome，包括 headless、remote-debugging、Playwright/Puppeteer 的 channel chrome、open -a。网页测试、截图、CDP 一律用 ego-browser skill（ego-lite）。
+2. 用 ego-lite 测试时，先按 ego-browser skill 新建自己的工作区再操作，不准在主人当前正在用的页面、标签或工作区里测试，测完关掉自己建的工作区。
+3. 起前端开发服务必须在命令行加 --no-open（例如 npx vite --port 5173 --no-open），不准用 --open false，不准改 cli.config.ts 里的 open 配置；页面只在自己新建的 ego-lite 工作区里打开。
+4. 编译和测试只在 ASMT（/Volumes/asmt）上做，不在本机空间。
